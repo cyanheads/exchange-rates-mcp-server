@@ -8,9 +8,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fxGetRates } from '@/mcp-server/tools/definitions/fx-get-rates.tool.js';
 import { unsupportedCurrency, upstreamNoData } from '@/services/frankfurter/errors.js';
 import * as serviceModule from '@/services/frankfurter/frankfurter-service.js';
-import type { FrankfurterRateResponse } from '@/services/frankfurter/types.js';
+import type { ResolvedSnapshot } from '@/services/frankfurter/types.js';
 
-const mockGetRates = vi.fn<(...args: unknown[]) => Promise<FrankfurterRateResponse>>();
+const mockGetRates = vi.fn<(...args: unknown[]) => Promise<ResolvedSnapshot>>();
 vi.spyOn(serviceModule, 'getFrankfurterService').mockReturnValue({
   getRates: mockGetRates,
 } as unknown as ReturnType<typeof serviceModule.getFrankfurterService>);
@@ -18,7 +18,7 @@ vi.spyOn(serviceModule, 'getFrankfurterService').mockReturnValue({
 /** A trimmed live ECB set — enough to show the accepted list rides along with a rejection. */
 const ACCEPTED = ['EUR', 'GBP', 'JPY', 'USD'];
 
-const baseResponse: FrankfurterRateResponse = {
+const baseResponse: ResolvedSnapshot = {
   amount: 1,
   base: 'USD',
   date: '2024-06-04',
@@ -221,6 +221,196 @@ describe('fx_get_rates', () => {
     expect(mockGetRates).not.toHaveBeenCalled();
   });
 
+  it('resolves explicit date "latest" with date_snapped: false on both surfaces', async () => {
+    mockGetRates.mockResolvedValue({ ...baseResponse, date: '2001-01-02' });
+    const wire = await runToolContract(fxGetRates, { base_currency: 'USD', date: 'latest' });
+    expect(wire.isError).toBeFalsy();
+    expect(mockGetRates).toHaveBeenCalledWith('USD', 'latest', undefined, expect.any(AbortSignal));
+    expect(wire.structuredContent).toMatchObject({
+      base_currency: 'USD',
+      rate_date: '2001-01-02',
+      date_snapped: false,
+    });
+    const text = wire.content.map((block) => (block as { text: string }).text).join('\n');
+    expect(text).toContain('**USD exchange rates** — 2001-01-02');
+    expect(text).not.toContain('snapped');
+  });
+
+  it.each(['LATEST', ' LATEST ', '12/24/2026', '2026-2-1', '2026-02-31'])(
+    'rejects %j with invalid_date_format, field "date", and recovery hint on both surfaces',
+    async (badDate) => {
+      const wire = await runToolContract(fxGetRates, { base_currency: 'USD', date: badDate });
+      expect(wire.isError).toBe(true);
+      expect(mockGetRates).not.toHaveBeenCalled();
+      const error = (
+        wire.structuredContent as { error: { message: string; data: Record<string, unknown> } }
+      ).error;
+      expect(error.data).toMatchObject({
+        field: 'date',
+        reason: 'invalid_date_format',
+        recovery: {
+          hint: 'Pass an ISO 8601 calendar date in YYYY-MM-DD form, for example 2024-06-01.',
+        },
+      });
+      expect(error.message).toBe(
+        `date "${badDate.trim()}" is not a valid YYYY-MM-DD calendar date.`,
+      );
+      const text = wire.content.map((block) => (block as { text: string }).text).join('\n');
+      expect(text).toContain('invalid_date_format');
+      expect(text).toContain('2024-06-01');
+    },
+  );
+
+  describe('date trimming and blank normalization (#59)', () => {
+    it.each(['', '   ', '\t \n', ' latest '])(
+      'treats date %j as latest with date_snapped: false even when raw date is older',
+      async (date) => {
+        mockGetRates.mockResolvedValue({ ...baseResponse, date: '2001-01-02' });
+        const wire = await runToolContract(fxGetRates, {
+          base_currency: ' usd ',
+          date,
+          symbols: [' eur ', ' gbp '],
+        });
+        expect(wire.isError).toBeFalsy();
+        expect(mockGetRates).toHaveBeenCalledWith(
+          ' usd ',
+          'latest',
+          [' eur ', ' gbp '],
+          expect.any(AbortSignal),
+        );
+        expect(wire.structuredContent).toMatchObject({
+          base_currency: 'USD',
+          rate_date: '2001-01-02',
+          date_snapped: false,
+        });
+        const text = wire.content.map((block) => (block as { text: string }).text).join('\n');
+        expect(text).toContain('**USD exchange rates** — 2001-01-02');
+        expect(text).not.toContain('snapped');
+      },
+    );
+
+    it('trims padded ISO date for exact business day (date_snapped: false) and weekend snap (date_snapped: true)', async () => {
+      mockGetRates.mockResolvedValue({ ...baseResponse, date: '2024-06-03' });
+      const exact = await runToolContract(fxGetRates, {
+        base_currency: ' usd ',
+        date: ' 2024-06-03 ',
+        symbols: [' eur '],
+      });
+      expect(exact.isError).toBeFalsy();
+      expect(mockGetRates).toHaveBeenCalledWith(
+        ' usd ',
+        '2024-06-03',
+        [' eur '],
+        expect.any(AbortSignal),
+      );
+      expect(exact.structuredContent).toMatchObject({
+        rate_date: '2024-06-03',
+        date_snapped: false,
+      });
+      expect(
+        exact.content.map((block) => (block as { text: string }).text).join('\n'),
+      ).not.toContain('snapped');
+
+      mockGetRates.mockResolvedValue({ ...baseResponse, date: '2024-05-31' });
+      const snapped = await runToolContract(fxGetRates, {
+        base_currency: ' usd ',
+        date: '\t2024-06-01\n',
+        symbols: [' eur '],
+      });
+      expect(snapped.isError).toBeFalsy();
+      expect(snapped.structuredContent).toMatchObject({
+        rate_date: '2024-05-31',
+        date_snapped: true,
+      });
+      expect(snapped.content.map((block) => (block as { text: string }).text).join('\n')).toContain(
+        'Requested date snapped to 2024-05-31',
+      );
+    });
+
+    it('uses trimmed date in missing_symbols coverage notices on both surfaces', async () => {
+      mockGetRates.mockResolvedValue({
+        amount: 1,
+        base: 'USD',
+        date: '2003-06-02',
+        rates: { EUR: 0.85 },
+        missingSymbols: [
+          {
+            code: 'ISK',
+            window: {
+              code: 'ISK',
+              name: 'Icelandic Króna',
+              start_date: '1999-01-04',
+              end_date: '2026-12-24',
+            },
+          },
+        ],
+      });
+      const wire = await runToolContract(fxGetRates, {
+        base_currency: 'USD',
+        date: ' 2003-06-02 ',
+        symbols: ['EUR', 'ISK'],
+      });
+      expect(wire.isError).toBeFalsy();
+      const expectedLead = 'No observation on 2003-06-02 for requested symbols: ISK.';
+      expect((wire.structuredContent as { notice: string }).notice).toContain(expectedLead);
+      expect((wire.structuredContent as { notice: string }).notice).toContain(
+        'no published rate on 2003-06-02',
+      );
+      const text = wire.content.map((block) => (block as { text: string }).text).join('\n');
+      expect(text).toContain(expectedLead);
+    });
+
+    it.each([
+      [' 1990-01-01 ', 'Date 1990-01-01 is before Frankfurter v1 data start 1999-01-04.'],
+      [' 2099-01-01 ', 'Date 2099-01-01 is in the future.'],
+    ])(
+      'trims out-of-range date %j before failing date_out_of_range with trimmed date in message',
+      async (date, expectedMessage) => {
+        const wire = await runToolContract(fxGetRates, { base_currency: 'USD', date });
+        expect(wire.isError).toBe(true);
+        expect(mockGetRates).not.toHaveBeenCalled();
+        const error = (
+          wire.structuredContent as { error: { message: string; data: Record<string, unknown> } }
+        ).error;
+        expect(error.data).toMatchObject({ reason: 'date_out_of_range' });
+        expect(error.message).toBe(expectedMessage);
+      },
+    );
+
+    it.each([
+      {
+        label: 'padded historical date',
+        date: ' 2000-01-04 ',
+        message: 'Frankfurter v1 returned no ILS rates for 2000-01-04.',
+      },
+      {
+        label: 'blank date',
+        date: '',
+        message: 'Frankfurter v1 returned no ILS rates for the latest published date.',
+      },
+      {
+        label: 'padded latest date',
+        date: ' latest ',
+        message: 'Frankfurter v1 returned no ILS rates for the latest published date.',
+      },
+    ])(
+      'echoes normalized date in upstream_no_data for $label on both surfaces',
+      async ({ date, message }) => {
+        mockGetRates.mockRejectedValue(upstreamNoData());
+        const wire = await runToolContract(fxGetRates, { base_currency: ' ils ', date });
+        expect(wire.isError).toBe(true);
+        const error = (
+          wire.structuredContent as { error: { message: string; data: Record<string, unknown> } }
+        ).error;
+        expect(error.message).toBe(message);
+        expect(error.data).toMatchObject({ reason: 'upstream_no_data' });
+        expect(wire.content.map((block) => (block as { text: string }).text).join('\n')).toContain(
+          message,
+        );
+      },
+    );
+  });
+
   /** A bodiless 404 names no code, so the tool's message names the base and date it asked for. */
   it.each([
     {
@@ -281,6 +471,56 @@ describe('fx_get_rates', () => {
       expect(text).toContain(
         "⚠️ *Requested date snapped to 2024-05-31: no rate was published for the requested date (weekend, holiday, or the day's fix not yet released)*",
       );
+    });
+
+    it('renders missing_symbols when present and omits the line when absent (#54)', () => {
+      expect(formatText(output)).not.toContain('Missing symbols');
+      const text = formatText({ ...output, missing_symbols: ['ISK', 'JPY'] });
+      expect(text).toContain('Missing symbols: ISK, JPY');
+    });
+  });
+
+  describe('partial success with missing_symbols (#54)', () => {
+    it('returns missing_symbols and emits a coverage notice composed with redenomination only for observed codes', async () => {
+      mockGetRates.mockResolvedValue({
+        amount: 1,
+        base: 'USD',
+        date: '2003-06-02',
+        rates: { TRY: 1.42 },
+        missingSymbols: [
+          {
+            code: 'ISK',
+            window: {
+              code: 'ISK',
+              name: 'Icelandic Króna',
+              start_date: '1999-01-04',
+              end_date: '2026-12-24',
+            },
+          },
+          { code: 'RON' },
+        ],
+      });
+
+      const wire = await runToolContract(fxGetRates, {
+        base_currency: 'USD',
+        date: '2003-06-02',
+        symbols: ['TRY', 'ISK', 'RON'],
+      });
+
+      expect(wire.isError).toBeFalsy();
+      expect(wire.structuredContent).toMatchObject({
+        rates: { TRY: 1.42 },
+        missing_symbols: ['ISK', 'RON'],
+        notice: expect.stringContaining('ISK (Icelandic Króna)'),
+      });
+      const structuredNotice = (wire.structuredContent as { notice: string }).notice;
+      expect(structuredNotice).toContain('1 TRY = 1,000,000 TRL');
+      expect(structuredNotice).not.toContain('1 RON = 10,000 ROL');
+      const text = wire.content.map((b) => (b as { text: string }).text).join('\n');
+      expect(text).toContain('Missing symbols: ISK, RON');
+      expect(text).toContain('ISK (Icelandic Króna)');
+      expect(text).toContain('1 TRY = 1,000,000 TRL');
+      expect(text).not.toContain('1 RON = 10,000 ROL');
     });
   });
 });

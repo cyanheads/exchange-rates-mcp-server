@@ -601,13 +601,13 @@ describe('coverage bounds on a dated upstream_no_data', () => {
         }),
       },
       {
-        match: /\/v1\/1999-01-04\.\.1999-12-31\?base=EUR$/,
+        match: /\/v1\/1999-01-04\.\.1999-12-31\?base=EUR&symbols=BRL,USD$/,
         respond: Response.json({
           rates: { '1999-01-04': { USD: 1.1789 }, '1999-12-31': { USD: 1.0046 } },
         }),
       },
       {
-        match: /\/v1\/2012-06-01\.\.2012-06-30\?base=EUR$/,
+        match: /\/v1\/2012-06-01\.\.2012-06-30\?base=EUR&symbols=ISK,USD$/,
         respond: Response.json({
           rates: { '2012-06-01': { USD: 1.2403 }, '2012-06-29': { USD: 1.259 } },
         }),
@@ -784,5 +784,227 @@ describe('coverage bounds on a dated upstream_no_data', () => {
       getFrankfurterService().getRate('USD', 'ISK', '2012-06-01', caller.signal),
     ).rejects.toBe(reason);
     expect(urls().filter((url) => url.includes('/v2/'))).toHaveLength(1);
+  });
+});
+
+describe('fx_get_rates partial success (#54)', () => {
+  const iskWindow = {
+    iso_code: 'ISK',
+    iso_numeric: '352',
+    name: 'Icelandic Króna',
+    symbol: 'kr.',
+    type: 'currency',
+    start_date: '1999-01-04',
+    end_date: '2026-12-24',
+  };
+  const installPartial = (metadataResponse: () => Response = () => Response.json([iskWindow])) => {
+    http = createFetchMock([
+      {
+        match: /\/v1\/currencies$/,
+        respond: Response.json({
+          EUR: 'Euro',
+          GBP: 'British Pound',
+          ISK: 'Icelandic Króna',
+          RON: 'Romanian Leu',
+          TRY: 'Turkish Lira',
+          USD: 'US Dollar',
+        }),
+      },
+      {
+        match: /\/v1\/2012-06-01\?base=EUR$/,
+        respond: Response.json({
+          amount: 1,
+          base: 'EUR',
+          date: '2012-06-01',
+          rates: { GBP: 0.80655, USD: 1.2322 },
+        }),
+      },
+      {
+        match: /\/v1\/2012-06-02\?base=EUR$/,
+        respond: Response.json({
+          amount: 1,
+          base: 'EUR',
+          date: '2012-06-01',
+          rates: { GBP: 0.80655, USD: 1.2322 },
+        }),
+      },
+      {
+        match: /\/v1\/2003-06-02\?base=EUR$/,
+        respond: Response.json({
+          amount: 1,
+          base: 'EUR',
+          date: '2003-06-02',
+          rates: { TRY: 1.66, USD: 1.1672 },
+        }),
+      },
+      {
+        match: 'https://api.frankfurter.dev/v2/currencies?scope=all&providers=ECB',
+        respond: metadataResponse,
+      },
+    ]);
+    http.install();
+  };
+
+  it('returns observed rates, sorted deduplicated missing_symbols, and coverage notice on both surfaces', async () => {
+    installPartial();
+    const wire = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: [' isk ', 'GBP', 'ISK'],
+    });
+    expect(wire.isError).toBeFalsy();
+    expect(wire.structuredContent).toMatchObject({
+      base_currency: 'USD',
+      rate_date: '2012-06-01',
+      date_snapped: false,
+      rates: { GBP: 0.80655 / 1.2322 },
+      missing_symbols: ['ISK'],
+      notice:
+        'No observation on 2012-06-01 for requested symbols: ISK. ISK (Icelandic Króna) has no published rate on 2012-06-01, inside its 1999-01-04 through 2026-12-24 coverage bounds; bounds can contain gaps.',
+    });
+    const text = wire.content.map((b) => (b as { text: string }).text).join('\n');
+    expect(text).toContain('Missing symbols: ISK');
+    expect(text).toContain('ISK (Icelandic Króna) has no published rate on 2012-06-01');
+  });
+
+  it('omits missing_symbols when all requested symbols resolve or when symbols is omitted', async () => {
+    installPartial();
+    const filtered = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: ['GBP'],
+    });
+    expect(filtered.structuredContent).not.toHaveProperty('missing_symbols');
+    expect(filtered.structuredContent).not.toHaveProperty('notice');
+    const unfiltered = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+    });
+    expect(unfiltered.structuredContent).not.toHaveProperty('missing_symbols');
+  });
+
+  it('degrades cleanly without bounds when metadata is unavailable', async () => {
+    installPartial(() => new Response(null, { status: 503 }));
+    const wire = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: ['GBP', 'ISK'],
+    });
+    expect(wire.isError).toBeFalsy();
+    expect(wire.structuredContent).toMatchObject({
+      rates: { GBP: 0.80655 / 1.2322 },
+      missing_symbols: ['ISK'],
+      notice: 'No observation on 2012-06-01 for requested symbols: ISK.',
+    });
+  });
+
+  it('handles statutory-only, EUR, and base-identity surviving legs with accurate provenance and date', async () => {
+    installPartial();
+    // Statutory-only surviving leg on a snapped weekend date
+    const statutoryOnly = await runToolContract(fxGetRates, {
+      base_currency: 'EUR',
+      date: '2012-06-02',
+      symbols: ['DEM', 'ISK'],
+    });
+    expect(statutoryOnly.isError).toBeFalsy();
+    expect(statutoryOnly.structuredContent).toMatchObject({
+      base_currency: 'EUR',
+      rate_date: '2012-06-02',
+      date_snapped: false,
+      rates: { DEM: 1.95583 },
+      missing_symbols: ['ISK'],
+      rate_type: 'Statutory euro conversion',
+      source: 'Council Regulation (EC) No 2866/98 as amended',
+      fixed_rates: [{ code: 'DEM', adoption_date: '1999-01-01', units_per_eur: 1.95583 }],
+    });
+    expect(statutoryOnly.structuredContent).not.toHaveProperty('fixed_rate_date');
+
+    // Mixed statutory + market base surviving on a snapped weekend date
+    const mixed = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-02',
+      symbols: ['DEM', 'ISK'],
+    });
+    expect(mixed.isError).toBeFalsy();
+    expect(mixed.structuredContent).toMatchObject({
+      base_currency: 'USD',
+      rate_date: '2012-06-01',
+      date_snapped: true,
+      fixed_rate_date: '2012-06-02',
+      rates: { DEM: 1.95583 / 1.2322 },
+      missing_symbols: ['ISK'],
+      rate_type: 'Frankfurter v1 rates with statutory euro conversion',
+      source: 'Frankfurter v1 and Council Regulation (EC) No 2866/98 as amended',
+    });
+
+    // Base identity surviving
+    const baseIdentity = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: ['USD', 'ISK'],
+    });
+    expect(baseIdentity.structuredContent).toMatchObject({
+      rates: { USD: 1 },
+      missing_symbols: ['ISK'],
+    });
+
+    // EUR identity surviving
+    const eurIdentity = await runToolContract(fxGetRates, {
+      base_currency: 'EUR',
+      date: '2012-06-01',
+      symbols: ['EUR', 'ISK'],
+    });
+    expect(eurIdentity.structuredContent).toMatchObject({
+      rates: { EUR: 1 },
+      missing_symbols: ['ISK'],
+      rate_type: 'Daily rate (Frankfurter v1)',
+      source: 'Frankfurter v1',
+    });
+  });
+
+  it('composes redenomination notice over observed codes only and preserves unknown-code and all-missing errors', async () => {
+    installPartial();
+    // TRY observed, RON missing -> TRY redenomination notice fires, RON does not
+    const composed = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2003-06-02',
+      symbols: ['TRY', 'RON'],
+    });
+    expect(composed.isError).toBeFalsy();
+    const notice = (composed.structuredContent as { notice: string }).notice;
+    expect(notice).toContain('No observation on 2003-06-02 for requested symbols: RON.');
+    expect(notice).toContain('1 TRY = 1,000,000 TRL');
+    expect(notice).not.toContain('1 RON = 10,000 ROL');
+
+    // Unknown code beats partial success
+    const unknown = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: ['GBP', 'ISK', 'ZZZ'],
+    });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'unsupported_currency', field: 'symbols', rejected_codes: ['ZZZ'] },
+      },
+    });
+
+    // All missing symbols still fails upstream_no_data with deduped missing_codes
+    const allMissing = await runToolContract(fxGetRates, {
+      base_currency: 'USD',
+      date: '2012-06-01',
+      symbols: ['ISK', ' isk '],
+    });
+    expect(allMissing.isError).toBe(true);
+    expect(allMissing.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'upstream_no_data',
+          field: 'symbols',
+          missing_codes: ['ISK'],
+          currency_windows: [{ code: 'ISK', start_date: '1999-01-04', end_date: '2026-12-24' }],
+        },
+      },
+    });
   });
 });

@@ -3,6 +3,7 @@
  * @module services/frankfurter/frankfurter-service
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { serializationError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
@@ -25,10 +26,10 @@ import {
 import type {
   CoverageWindow,
   Currency,
-  CurrencyMap,
   DiscoveredCurrency,
   FrankfurterRateResponse,
   FrankfurterSeriesResponse,
+  MissingSymbol,
   ResolvedRate,
   ResolvedSnapshot,
   SeriesRow,
@@ -61,6 +62,19 @@ export function isIsoDate(value: string): boolean {
   const parsed = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
+
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
+const CurrencyCodeSchema = z.string().regex(CURRENCY_CODE_RE);
+const IsoDateSchema = z.string().refine(isIsoDate);
+const RateMapSchema = z.record(CurrencyCodeSchema, z.number().finite().positive());
+const PointResponseSchema = z.object({ date: IsoDateSchema, rates: RateMapSchema });
+const SeriesResponseSchema = z.object({ rates: z.record(IsoDateSchema, RateMapSchema) });
+const CurrencyMapSchema = z
+  .record(
+    CurrencyCodeSchema,
+    z.string().refine((name) => name.trim().length > 0),
+  )
+  .refine((map) => Object.keys(map).length > 0);
 
 /** Boundary guard for date inputs. Throws `invalid_date_format` naming the field at fault. */
 function assertDateFormat(date: string, field: string): void {
@@ -157,10 +171,7 @@ class FrankfurterService {
   ): Promise<{ currencies: DiscoveredCurrency[]; as_of: string; notice?: string }> {
     const current = await this.listCurrencies(signal);
     signal?.throwIfAborted();
-    const { date: as_of } = await this.fetchJson<FrankfurterRateResponse>(
-      '/latest?base=EUR',
-      signal,
-    );
+    const { date: as_of } = await this.fetchJson('/latest?base=EUR', PointResponseSchema, signal);
     const metadata = await this.currencyMetadata(signal);
     const bounds = new Map(metadata?.map((currency) => [currency.code, currency]));
     const currencies: DiscoveredCurrency[] = current.map((currency) => {
@@ -236,7 +247,7 @@ class FrankfurterService {
     const cached = this.currencyCache;
     if (cached && Date.now() - cached.fetchedAt <= CURRENCY_CACHE_TTL_MS) return cached;
 
-    const map = await this.fetchJson<CurrencyMap>('/currencies', signal);
+    const map = await this.fetchJson('/currencies', CurrencyMapSchema, signal);
     signal?.throwIfAborted();
     const list = Object.entries(map)
       .map(([code, name]) => ({ code, name }))
@@ -280,19 +291,31 @@ class FrankfurterService {
     available: Set<string>,
     requested: CoverageContext['requested'],
     signal?: AbortSignal,
+    options?: {
+      allowPartialField?: string;
+      expandAccepted?: () => Promise<Iterable<string>>;
+    },
   ): Promise<void> {
-    const accepted = [...available].sort();
-    const absent = fields.map(
-      ([field, codes]) => [field, codes.filter((code) => !available.has(code))] as const,
-    );
-    if (absent.every(([, codes]) => codes.length === 0)) return;
+    const absent = fields.map(([field, codes]) => ({
+      field,
+      codes,
+      missing: codes.filter((code) => !available.has(code)),
+    }));
+    if (absent.every(({ missing }) => missing.length === 0)) return;
     const current = await this.currencies(signal);
-    for (const [field, missing] of absent) {
+    for (const { field, missing } of absent) {
       const unknown = [...new Set(missing.filter((code) => !current.codes.has(code)))].sort();
-      if (unknown.length > 0) throw await this.currencyRejection(field, unknown, accepted, signal);
+      if (unknown.length > 0) {
+        const acceptedCodes = new Set(available);
+        if (options?.expandAccepted) {
+          for (const code of await options.expandAccepted()) acceptedCodes.add(code);
+        }
+        throw await this.currencyRejection(field, unknown, [...acceptedCodes].sort(), signal);
+      }
     }
-    for (const [field, missing] of absent) {
+    for (const { field, codes, missing } of absent) {
       if (missing.length === 0) continue;
+      if (field === options?.allowPartialField && missing.length < codes.length) continue;
       const metadata = await this.currencyMetadata(signal);
       throw upstreamNoData(field, missing, metadata && { requested, windows: metadata });
     }
@@ -364,7 +387,7 @@ class FrankfurterService {
   ): Promise<ResolvedSnapshot> {
     const upper_base = base.trim().toUpperCase();
     const upper_symbols = symbols?.map((s) => s.trim().toUpperCase()) ?? [];
-    const { raw, fixed, statutory } = await this.resolveSnapshot(
+    const { raw, fixed, effectiveDate } = await this.resolveSnapshot(
       upper_base,
       upper_symbols,
       'symbols',
@@ -379,18 +402,51 @@ class FrankfurterService {
         ? upper_symbols
         : ['EUR', ...Object.keys(raw.rates)].filter((code) => code !== upper_base);
     const rates = Object.create(null) as Record<string, number>;
-    const missing = requested.filter((code) => eurLeg(code, raw.rates, fixed) === undefined);
-    if (missing.length > 0) throw upstreamNoData('symbols', missing);
+    const missingSet = new Set<string>();
     for (const code of requested) {
       const leg = eurLeg(code, raw.rates, fixed);
-      if (leg === undefined) throw upstreamNoData('symbols', [code]);
-      rates[code] = leg / baseLeg;
+      if (leg === undefined) {
+        missingSet.add(code);
+      } else {
+        rates[code] = leg / baseLeg;
+      }
     }
+    const missingCodes = [...missingSet].sort();
+    const observedCodes = Object.keys(rates);
+    if (missingCodes.length > 0 && observedCodes.length === 0) {
+      throw upstreamNoData('symbols', missingCodes);
+    }
+    let missingSymbols: MissingSymbol[] | undefined;
+    if (missingCodes.length > 0) {
+      const metadata = date !== 'latest' ? await this.currencyMetadata(signal) : undefined;
+      missingSymbols = missingCodes.map((code) => {
+        const window = metadata?.find((currency) => currency.code === code);
+        return { code, ...(window && { window }) };
+      });
+    }
+    const returnedCodes = [upper_base, ...observedCodes];
+    const survivingFixed = new Map<string, StatutoryRate>();
+    for (const code of returnedCodes) {
+      const factor = fixed.get(code);
+      if (factor) survivingFixed.set(code, factor);
+    }
+    const isFixedOnly = fixedOnly(returnedCodes, survivingFixed);
+    const resolvedStatutory =
+      survivingFixed.size > 0
+        ? {
+            fixedRates: [...survivingFixed.values()],
+            market: !isFixedOnly,
+            date: effectiveDate,
+          }
+        : undefined;
+    const resolvedDate = isFixedOnly ? effectiveDate : raw.date;
     return {
       ...raw,
       base: upper_base,
+      date: resolvedDate,
       rates,
-      ...(statutory && { statutory }),
+      ...(missingSymbols && { missingSymbols }),
+      ...(resolvedStatutory && { statutory: resolvedStatutory }),
     };
   }
 
@@ -416,7 +472,12 @@ class FrankfurterService {
     const statutory =
       fixed.size > 0 ? { fixedRates: [...fixed.values()], market, date: effectiveDate } : undefined;
     if (!market) {
-      return { raw: { amount: 1, base: 'EUR', date: effectiveDate, rates: {} }, fixed, statutory };
+      return {
+        raw: { amount: 1, base: 'EUR', date: effectiveDate, rates: {} },
+        fixed,
+        statutory,
+        effectiveDate,
+      };
     }
 
     if (date === 'latest') {
@@ -426,7 +487,7 @@ class FrankfurterService {
         await this.assertSupportedCurrencies(quoteField, marketQuotes, signal);
     }
     const endpoint = date === 'latest' ? '/latest' : `/${encodeURIComponent(date)}`;
-    const raw = await this.fetchJson<FrankfurterRateResponse>(`${endpoint}?base=EUR`, signal);
+    const raw = await this.fetchJson(`${endpoint}?base=EUR`, PointResponseSchema, signal);
     if (date !== 'latest') {
       await this.assertHistoricalCurrencies(
         [
@@ -436,9 +497,10 @@ class FrankfurterService {
         new Set(['EUR', ...Object.keys(raw.rates), ...fixed.keys()]),
         { start: date, end: date },
         signal,
+        quoteField === 'symbols' ? { allowPartialField: 'symbols' } : undefined,
       );
     }
-    return { raw, fixed, statutory };
+    return { raw, fixed, statutory, effectiveDate };
   }
 
   // ── Time-series ─────────────────────────────────────────────────────────────
@@ -486,9 +548,27 @@ class FrankfurterService {
     let marketRates: FrankfurterSeriesResponse['rates'] = {};
 
     if (startDate <= marketEnd) {
-      const url = `/${encodeURIComponent(startDate)}..${encodeURIComponent(marketEnd)}?base=EUR`;
+      const startFactors = fixedRatesFor(codes, startDate, enabled);
+      /**
+       * On the official base, filter range transfers to the pair's market-needed legs plus
+       * `USD` as a calendar anchor: `USD` appears on every ECB publication day since
+       * 1999-01-04, keeping dates where pair legs are absent so missing-coverage counts and
+       * weekend-in-gap attribution match unfiltered responses at ~10–18x smaller payloads.
+       */
+      const symbolsQuery = enabled
+        ? `&symbols=${[
+            ...new Set([
+              ...codes.filter((code) => code !== 'EUR' && !startFactors.has(code)),
+              'USD',
+            ]),
+          ]
+            .sort()
+            .map(encodeURIComponent)
+            .join(',')}`
+        : '';
+      const url = `/${encodeURIComponent(startDate)}..${encodeURIComponent(marketEnd)}?base=EUR${symbolsQuery}`;
       try {
-        marketRates = (await this.fetchJson<FrankfurterSeriesResponse>(url, signal)).rates;
+        marketRates = (await this.fetchJson(url, SeriesResponseSchema, signal)).rates;
       } catch (error) {
         signal?.throwIfAborted();
         /** A v1 404 for the market prefix still leaves a valid statutory suffix. */
@@ -500,6 +580,21 @@ class FrankfurterService {
         for (const code of Object.keys(rates)) available.add(code);
       }
       if (fixedSuffix) available.add('EUR');
+      const expandAccepted = enabled
+        ? async (): Promise<string[]> => {
+            try {
+              const snapshot = await this.fetchJson(
+                `/${encodeURIComponent(startDate)}?base=EUR`,
+                PointResponseSchema,
+                signal,
+              );
+              return ['EUR', ...Object.keys(snapshot.rates)];
+            } catch {
+              signal?.throwIfAborted();
+              return [];
+            }
+          }
+        : undefined;
       await this.assertHistoricalCurrencies(
         [
           ['base_currency', [upper_base]],
@@ -508,6 +603,7 @@ class FrankfurterService {
         available,
         { start: startDate, end: endDate },
         signal,
+        expandAccepted ? { expandAccepted } : undefined,
       );
     }
 
@@ -594,12 +690,8 @@ class FrankfurterService {
 
   // ── HTTP helpers ────────────────────────────────────────────────────────────
 
-  private fetchJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  private fetchJson<T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal): Promise<T> {
     const url = `${this.baseUrl}${path}`;
-    const deadlineSignal = AbortSignal.any([
-      ...(signal ? [signal] : []),
-      AbortSignal.timeout(12_000),
-    ]);
     return withRetry(
       async ({ signal: attemptSignal }) => {
         attemptSignal.throwIfAborted();
@@ -632,18 +724,18 @@ class FrankfurterService {
 
         if (!response.ok) {
           /**
-           * This unfiltered EUR request returning 404 means no served data for
-           * the requested interval. Both this and the 4xx codes from
-           * `httpErrorFromResponse` classify as non-transient, so a deterministic
-           * input failure is surfaced immediately instead of burning retries.
+           * A 404 from Frankfurter v1 means no served data for the requested interval.
+           * Both this and the 4xx codes from `httpErrorFromResponse` classify as
+           * non-transient, so a deterministic input failure is surfaced immediately
+           * instead of burning retries.
            */
           if (response.status === 404) throw upstreamNoData();
           throw await httpErrorFromResponse(response, { service: 'Frankfurter' });
         }
 
-        let body: T;
+        let body: unknown;
         try {
-          body = (await response.json()) as T;
+          body = await response.json();
         } catch (err) {
           signal?.throwIfAborted();
           /** A fully read body that is not JSON (an HTML interstitial) will not parse on retry. */
@@ -659,9 +751,19 @@ class FrankfurterService {
           throw err;
         }
         signal?.throwIfAborted();
-        return body;
+        const parsed = schema.safeParse(body);
+        if (!parsed.success) {
+          throw serializationError(
+            'Frankfurter returned an unexpected response shape.',
+            undefined,
+            {
+              cause: parsed.error,
+            },
+          );
+        }
+        return parsed.data;
       },
-      { maxRetries: 2, baseDelayMs: 500, signal: deadlineSignal },
+      { maxRetries: 2, baseDelayMs: 500, ...(signal && { signal }), deadlineMs: 12_000 },
     );
   }
 }

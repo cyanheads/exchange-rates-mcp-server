@@ -30,10 +30,10 @@ export interface DiscoveredCurrency extends Currency {
   units_per_eur?: number;
 }
 
-/** Raw API response from GET /latest or GET /{date}. */
+/** Validated response shape from GET /latest or GET /{date}. */
 export interface FrankfurterRateResponse {
-  amount: number;
-  base: string;
+  amount?: number;
+  base?: string;
   date: string;
   rates: { [code: string]: number };
 }
@@ -44,18 +44,26 @@ export interface StatutoryInputs {
   market: boolean;
 }
 
+/** A known requested symbol without an observation on a snapshot date. */
+export interface MissingSymbol {
+  code: string;
+  window?: CoverageWindow;
+}
+
 /** A normalized snapshot, adding provenance only when a statutory factor was used. */
 export interface ResolvedSnapshot extends FrankfurterRateResponse {
+  base: string;
+  missingSymbols?: MissingSymbol[];
   statutory?: StatutoryInputs & { date: string };
 }
 
-/** Raw API response from GET /{start}..{end} (time series). */
+/** Validated response shape from GET /{start}..{end} (time series). */
 export interface FrankfurterSeriesResponse {
-  amount: number;
-  base: string;
-  end_date: string;
+  amount?: number;
+  base?: string;
+  end_date?: string;
   rates: { [date: string]: { [code: string]: number } };
-  start_date: string;
+  start_date?: string;
 }
 
 /** A resolved exchange rate with provenance. */

@@ -306,7 +306,7 @@ describe('upstream_no_data contract', () => {
     ],
     [
       fxGetRates,
-      'Every requested currency is supported but Frankfurter v1 has no observation for a requested currency on this date.',
+      'Every requested currency is supported but Frankfurter v1 has no observation for base_currency or for any requested symbol on this date.',
       pointRecovery,
     ],
     [

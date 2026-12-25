@@ -13,7 +13,8 @@ import {
   type FetchMockHarness,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as serverConfig from '@/config/server-config.js';
 import { getServerConfig } from '@/config/server-config.js';
 import { fxGetRate } from '@/mcp-server/tools/definitions/fx-get-rate.tool.js';
 import {
@@ -174,7 +175,7 @@ describe('getRate', () => {
       { date: '2005-06-02', rate: 4, base_currency: 'CYP', quote_currency: 'USD' },
     ]);
     expect(requestedUrls()).toEqual([
-      'https://api.frankfurter.dev/v1/2005-06-01..2005-06-06?base=EUR',
+      'https://api.frankfurter.dev/v1/2005-06-01..2005-06-06?base=EUR&symbols=CYP,USD',
       'https://api.frankfurter.dev/v2/currencies?scope=all&providers=ECB',
     ]);
   });
@@ -447,8 +448,8 @@ describe('getTimeSeries', () => {
     );
 
     // The self-pair never reaches the API — USD is quoted against EUR instead.
-    expect(requestedUrls().some((url) => url.includes('base=EUR'))).toBe(true);
-    expect(requestedUrls().some((url) => url.includes('symbols=USD'))).toBe(false);
+    expect(requestedUrls().some((url) => url.includes('base=EUR&symbols=USD'))).toBe(true);
+    expect(requestedUrls().some((url) => url.includes('base=USD'))).toBe(false);
     expect(result.rows).toEqual([
       { date: '2024-06-03', rate: 1, base_currency: 'USD', quote_currency: 'USD' },
       { date: '2024-06-04', rate: 1, base_currency: 'USD', quote_currency: 'USD' },
@@ -724,7 +725,11 @@ describe('unsupported currency rejection', () => {
   it('carries the accepted set on a rejected quote in a time series', async () => {
     stubFetch([
       [/\/currencies$/, CURRENCIES],
-      [/2024-06-03\.\.2024-06-05/, { rates: { '2024-06-03': { USD: 1.1, GBP: 0.85 } } }],
+      [/2024-06-03\.\.2024-06-05/, { rates: { '2024-06-03': { USD: 1.1 } } }],
+      [
+        /\/2024-06-03\?base=EUR$/,
+        { amount: 1, base: 'EUR', date: '2024-06-03', rates: { USD: 1.1, GBP: 0.85 } },
+      ],
     ]);
 
     await expect(
@@ -752,5 +757,344 @@ describe('unsupported currency rejection', () => {
     expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(error.data?.reason).not.toBe('unsupported_currency');
     expect(requestedUrls()).toHaveLength(1);
+  });
+});
+
+describe('v1 response body validation (#57)', () => {
+  beforeEach(() => resetFrankfurterService());
+  afterEach(restoreFetch);
+
+  const rejectionOf = async (promise: Promise<unknown>) =>
+    promise.then(
+      () => expect.unreachable('expected validation to reject'),
+      (e: unknown) =>
+        e as Error & { code: number; data?: Record<string, unknown>; cause?: unknown },
+    );
+
+  it.each([
+    ['string rate', { amount: 1, base: 'EUR', date: '2026-12-24', rates: { USD: '1.0695' } }],
+    ['null rate', { amount: 1, base: 'EUR', date: '2026-12-24', rates: { JPY: null } }],
+    ['zero rate', { amount: 1, base: 'EUR', date: '2026-12-24', rates: { GBP: 0 } }],
+    ['negative rate', { amount: 1, base: 'EUR', date: '2026-12-24', rates: { GBP: -1.2 } }],
+    ['invalid currency key', { date: '2026-12-24', rates: { usd: 1.1 } }],
+    ['invalid calendar date', { date: '2024-02-31', rates: { USD: 1.1 } }],
+    ['empty object', {}],
+  ])(
+    'rejects malformed point response (%s) on attempt 1 with SerializationError and no URL in error.data',
+    async (_label, badBody) => {
+      let rateCalls = 0;
+      http = createFetchMock([
+        { match: /\/currencies$/, respond: Response.json(CURRENCIES) },
+        {
+          match: /\/latest\?/,
+          respond: () => {
+            rateCalls++;
+            return Response.json(badBody);
+          },
+        },
+      ]);
+      http.install();
+
+      const error = await rejectionOf(getFrankfurterService().getRates('EUR', 'latest'));
+
+      expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
+      expect(error.message).toBe('Frankfurter returned an unexpected response shape.');
+      expect(error.data).toBeUndefined();
+      expect(rateCalls).toBe(1);
+    },
+  );
+
+  it.each([
+    ['empty object', {}],
+    ['impossible date key', { rates: { '2024-02-31': { USD: 1.1 } } }],
+    ['null rate in date map', { rates: { '2024-06-03': { USD: null } } }],
+    ['zero rate in date map', { rates: { '2024-06-03': { USD: 0 } } }],
+    ['invalid code key in date map', { rates: { '2024-06-03': { US: 1.1 } } }],
+  ])(
+    'rejects malformed series response (%s) on attempt 1 with SerializationError and no URL in error.data',
+    async (_label, badBody) => {
+      let rangeCalls = 0;
+      http = createFetchMock([
+        {
+          match: /2024-06-03\.\.2024-06-05/,
+          respond: () => {
+            rangeCalls++;
+            return Response.json(badBody);
+          },
+        },
+      ]);
+      http.install();
+
+      const error = await rejectionOf(
+        getFrankfurterService().getTimeSeries('USD', 'EUR', '2024-06-03', '2024-06-05'),
+      );
+
+      expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
+      expect(error.message).toBe('Frankfurter returned an unexpected response shape.');
+      expect(error.data).toBeUndefined();
+      expect(rangeCalls).toBe(1);
+    },
+  );
+
+  it.each([
+    ['empty map', {}],
+    ['lowercase key', { usd: 'US Dollar' }],
+    ['empty name', { USD: '' }],
+    ['non-string name', { USD: 42 }],
+  ])(
+    'rejects malformed /currencies (%s) without retrying or caching, and recovers once restored',
+    async (_label, badBody) => {
+      let calls = 0;
+      let broken = true;
+      http = createFetchMock([
+        {
+          match: /\/currencies$/,
+          respond: () => {
+            calls++;
+            return Response.json(broken ? badBody : CURRENCIES);
+          },
+        },
+        {
+          match: /\/latest\?/,
+          respond: Response.json({ date: '2024-06-03', rates: { USD: 1.1 } }),
+        },
+      ]);
+      http.install();
+      const service = getFrankfurterService();
+
+      const error = await rejectionOf(service.getRate('USD', 'EUR', 'latest'));
+      expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
+      expect(error.message).toBe('Frankfurter returned an unexpected response shape.');
+      expect(error.data).toBeUndefined();
+      expect(calls).toBe(1);
+
+      broken = false;
+      const recovered = await service.getRate('USD', 'EUR', 'latest');
+      expect(recovered.rate).toBe(1 / 1.1);
+      expect(calls).toBe(2);
+    },
+  );
+
+  it('accepts extra top-level keys and sparse empty rates maps on point and series responses', async () => {
+    stubFetch([
+      [/\/currencies$/, CURRENCIES],
+      [
+        /\/2024-06-03\?/,
+        { amount: 1, base: 'EUR', date: '2024-06-03', rates: {}, provider: 'ECB' },
+      ],
+      [
+        /2024-06-03\.\.2024-06-04/,
+        {
+          amount: 1,
+          base: 'EUR',
+          provider: 'ECB',
+          rates: { '2024-06-03': {}, '2024-06-04': { USD: 1.1 } },
+        },
+      ],
+    ]);
+
+    await expect(getFrankfurterService().getRate('USD', 'EUR', '2024-06-03')).rejects.toMatchObject(
+      { data: { reason: 'upstream_no_data', field: 'base_currency', missing_codes: ['USD'] } },
+    );
+    const series = await getFrankfurterService().getTimeSeries(
+      'EUR',
+      'USD',
+      '2024-06-03',
+      '2024-06-04',
+    );
+    expect(series.rows).toEqual([
+      { date: '2024-06-04', rate: 1.1, base_currency: 'EUR', quote_currency: 'USD' },
+    ]);
+  });
+});
+
+describe('filtered time-series range requests (#53)', () => {
+  beforeEach(() => resetFrankfurterService());
+  afterEach(() => {
+    restoreFetch();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['EUR', 'USD', '1999-01-04', '1999-01-05', 'USD', { USD: 1.18 }],
+    ['EUR', 'EUR', '2024-06-03', '2024-06-03', 'USD', { USD: 1.09 }],
+    ['USD', 'GBP', '2024-06-03', '2024-06-05', 'GBP,USD', { GBP: 0.85, USD: 1.09 }],
+    ['BRL', 'ILS', '2000-01-13', '2000-01-14', 'BRL,ILS,USD', { BRL: 1.88, ILS: 4.18, USD: 1.03 }],
+    ['HRK', 'USD', '2022-12-28', '2023-01-04', 'HRK,USD', { HRK: 7.53, USD: 1.06 }],
+    ['DEM', 'USD', '1999-01-04', '1999-01-05', 'USD', { USD: 1.18 }],
+    ['DEM', 'GBP', '1999-01-04', '1999-01-05', 'GBP,USD', { GBP: 0.71, USD: 1.18 }],
+  ])(
+    'appends symbols=%s on official base for %s/%s (%s..%s)',
+    async (base, quote, start, end, expectedSymbols, dayRates) => {
+      stubFetch([
+        [
+          new RegExp(`/${start}\\.\\.${end}\\?base=EUR&symbols=${expectedSymbols}$`),
+          { rates: { [start]: dayRates } },
+        ],
+      ]);
+
+      const result = await getFrankfurterService().getTimeSeries(base, quote, start, end);
+
+      expect(result.rows.length).toBeGreaterThan(0);
+      expect(requestedUrls()).toEqual([
+        `https://api.frankfurter.dev/v1/${start}..${end}?base=EUR&symbols=${expectedSymbols}`,
+      ]);
+    },
+  );
+
+  it('keeps range requests unfiltered on a custom FRANKFURTER_BASE_URL', async () => {
+    const config = serverConfig.getServerConfig();
+    vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+      ...config,
+      frankfurterBaseUrl: 'https://custom.example/v1',
+    });
+    http = createFetchMock([
+      {
+        match: 'https://custom.example/v1/2024-06-03..2024-06-05?base=EUR',
+        respond: Response.json({ rates: { '2024-06-03': { GBP: 0.85, USD: 1.09 } } }),
+      },
+    ]);
+    http.install();
+
+    const result = await getFrankfurterService().getTimeSeries(
+      'USD',
+      'GBP',
+      '2024-06-03',
+      '2024-06-05',
+    );
+
+    expect(result.rows).toHaveLength(1);
+    expect(requestedUrls()).toEqual(['https://custom.example/v1/2024-06-03..2024-06-05?base=EUR']);
+  });
+
+  it('preserves missing-coverage counts and weekend-in-gap attribution with USD calendar anchor', async () => {
+    stubFetch([
+      [/\/currencies$/, { ...CURRENCIES, ISK: 'Icelandic Króna' }],
+      [
+        /\/2008-12-01\.\.2008-12-08\?base=EUR&symbols=ISK,USD$/,
+        {
+          rates: {
+            '2008-12-01': { ISK: 290, USD: 1.26 },
+            '2008-12-02': { ISK: 290, USD: 1.26 },
+            '2008-12-03': { ISK: 290, USD: 1.27 },
+            '2008-12-04': { USD: 1.26 },
+            '2008-12-05': { USD: 1.27 },
+            '2008-12-08': { USD: 1.29 },
+          },
+        },
+      ],
+      [
+        /\/2012-06-02\.\.2012-06-03\?base=EUR&symbols=ISK,USD$/,
+        { rates: { '2012-06-01': { USD: 1.2322 } } },
+      ],
+    ]);
+
+    const service = getFrankfurterService();
+    const partial = await service.getTimeSeries('EUR', 'ISK', '2008-12-01', '2008-12-08');
+    expect(partial.rows).toHaveLength(3);
+    expect(partial.missingCoverage).toEqual({
+      count: 3,
+      firstDate: '2008-12-04',
+      lastDate: '2008-12-08',
+      codes: [{ code: 'ISK', start: '2008-12-04', end: '2008-12-08' }],
+    });
+
+    const beforeMiss = requestedUrls().length;
+    await expect(
+      service.getTimeSeries('EUR', 'ISK', '2012-06-02', '2012-06-03'),
+    ).rejects.toMatchObject({
+      data: { reason: 'upstream_no_data', field: 'quote_currency', missing_codes: ['ISK'] },
+    });
+    const missV1Urls = requestedUrls()
+      .slice(beforeMiss)
+      .filter((url) => url.includes('/v1/') && !url.endsWith('/currencies'));
+    expect(missV1Urls).toEqual([
+      'https://api.frankfurter.dev/v1/2012-06-02..2012-06-03?base=EUR&symbols=ISK,USD',
+    ]);
+  });
+
+  it('fetches one unfiltered start_date snapshot on unsupported_currency and unions with observed codes', async () => {
+    stubFetch([
+      [/\/currencies$/, { ...CURRENCIES, BRL: 'Brazilian Real' }],
+      [
+        /\/1999-01-04\.\.2000-01-20\?base=EUR&symbols=BRL,USD,ZZZ$/,
+        {
+          rates: {
+            '1999-01-04': { USD: 1.18 },
+            '2000-01-13': { BRL: 1.88, USD: 1.03 },
+          },
+        },
+      ],
+      [
+        /\/1999-01-04\?base=EUR$/,
+        { date: '1999-01-04', rates: { CYP: 0.58, GBP: 0.71, USD: 1.18 } },
+      ],
+    ]);
+
+    await expect(
+      getFrankfurterService().getTimeSeries('BRL', 'ZZZ', '1999-01-04', '2000-01-20'),
+    ).rejects.toMatchObject({
+      data: {
+        reason: 'unsupported_currency',
+        field: 'quote_currency',
+        rejected_codes: ['ZZZ'],
+        accepted_codes: ['BRL', 'CYP', 'EUR', 'GBP', 'USD'],
+      },
+    });
+    expect(requestedUrls().filter((url) => url.endsWith('/1999-01-04?base=EUR'))).toHaveLength(1);
+  });
+
+  it('falls back to range-observed accepted_codes if the unsupported_currency snapshot returns 404', async () => {
+    http = createFetchMock([
+      { match: /\/currencies$/, respond: Response.json(CURRENCIES) },
+      {
+        match: /\/2024-06-03\.\.2024-06-05\?base=EUR&symbols=TWD,USD$/,
+        respond: Response.json({ rates: { '2024-06-03': { USD: 1.09 } } }),
+      },
+      { match: /\/2024-06-03\?base=EUR$/, respond: new Response(null, { status: 404 }) },
+      {
+        match: /\/v2\/currencies\?scope=all&providers=ECB$/,
+        respond: new Response(null, { status: 503 }),
+      },
+    ]);
+    http.install();
+
+    await expect(
+      getFrankfurterService().getTimeSeries('USD', 'TWD', '2024-06-03', '2024-06-05'),
+    ).rejects.toMatchObject({
+      data: {
+        reason: 'unsupported_currency',
+        field: 'quote_currency',
+        rejected_codes: ['TWD'],
+        accepted_codes: ['EUR', 'USD'],
+      },
+    });
+  });
+
+  it('rethrows caller cancellation during the unsupported_currency start_date snapshot', async () => {
+    const caller = new AbortController();
+    const reason = new Error('cancelled during accepted_codes snapshot');
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/currencies')) return Response.json(CURRENCIES);
+      if (url.includes('2024-06-03..2024-06-05')) {
+        return Response.json({ rates: { '2024-06-03': { USD: 1.09 } } });
+      }
+      if (url.endsWith('/2024-06-03?base=EUR')) {
+        caller.abort(reason);
+        init?.signal?.throwIfAborted();
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await expect(
+      getFrankfurterService().getTimeSeries(
+        'USD',
+        'TWD',
+        '2024-06-03',
+        '2024-06-05',
+        caller.signal,
+      ),
+    ).rejects.toBe(reason);
   });
 });

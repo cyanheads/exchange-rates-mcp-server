@@ -39,7 +39,10 @@ const fetchMock = vi.fn(async (url: string) => {
     ]);
   }
   if (url.endsWith('/currencies')) return Response.json({ EUR: 'Euro', TRY: 'Turkish Lira' });
-  const match = /\/v1\/(\d{4}-\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?\?base=EUR$/.exec(url);
+  const match =
+    /\/v1\/(\d{4}-\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?\?base=EUR(?:&symbols=[A-Z,]+)?$/.exec(
+      url,
+    );
   if (match?.[2]) {
     const rates = match[1]?.startsWith('2005')
       ? {

@@ -2,6 +2,7 @@
  * @fileoverview Cancellation and retry controls at the real Frankfurter HTTP boundary.
  * @module tests/services/frankfurter-cancellation.test
  */
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getFrankfurterService,
@@ -163,4 +164,103 @@ describe('Frankfurter cancellation', () => {
       await expect(service.listCurrencies(caller.signal)).rejects.toBe(reason);
     },
   );
+});
+
+describe('Frankfurter retry deadline (#58)', () => {
+  const rateLimit = (retryAfter: string) =>
+    new Response('rate limited', { status: 429, headers: { 'Retry-After': retryAfter } });
+
+  const rejectionOf = async (promise: Promise<unknown>) =>
+    promise.then(
+      () => expect.unreachable('expected request to reject'),
+      (error: unknown) =>
+        error as { code: number; message: string; data?: Record<string, unknown> },
+    );
+
+  it('fails fast with 429 and retryAfter preserved when Retry-After: 7 outlasts remaining deadline', async () => {
+    vi.useFakeTimers();
+    install((request) =>
+      request.url.endsWith('/currencies') ? Response.json(currencies) : rateLimit('7'),
+    );
+    const service = getFrankfurterService();
+    const pending = rejectionOf(service.getRate('USD', 'EUR', 'latest'));
+    await vi.advanceTimersByTimeAsync(7_000);
+    const error = await pending;
+
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({ status: 429, retryAfter: '7' });
+    // 1 /currencies + 2 /latest attempts (attempt 2 sees 7s > ~5s remaining and fails fast)
+    expect(requests.filter((r) => r.url.includes('/latest'))).toHaveLength(2);
+  });
+
+  it('runs all 3 attempts for Retry-After: 2 and exhausts with 429 and retryAfter', async () => {
+    vi.useFakeTimers();
+    install((request) =>
+      request.url.endsWith('/currencies') ? Response.json(currencies) : rateLimit('2'),
+    );
+    const service = getFrankfurterService();
+    const pending = rejectionOf(service.getRate('USD', 'EUR', 'latest'));
+    await vi.advanceTimersByTimeAsync(4_000);
+    const error = await pending;
+
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({ status: 429, retryAfter: '2', retryAttempts: 3 });
+    expect(requests.filter((r) => r.url.includes('/latest'))).toHaveLength(3);
+  });
+
+  it('fails immediately on attempt 1 for Retry-After: 60 with retryAfter intact', async () => {
+    vi.useFakeTimers();
+    install((request) =>
+      request.url.endsWith('/currencies') ? Response.json(currencies) : rateLimit('60'),
+    );
+    const service = getFrankfurterService();
+    const pending = rejectionOf(service.getRate('USD', 'EUR', 'latest'));
+    await vi.advanceTimersByTimeAsync(0);
+    const error = await pending;
+
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({ status: 429, retryAfter: '60' });
+    expect(requests.filter((r) => r.url.includes('/latest'))).toHaveLength(1);
+  });
+
+  it('rejects with Timeout and retry_deadline_exceeded when slow 503s exceed the 12 s deadline', async () => {
+    vi.useFakeTimers();
+    install((request) => {
+      if (request.url.endsWith('/currencies')) return Response.json(currencies);
+      return new Promise<Response>((resolve, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+          once: true,
+        });
+        setTimeout(() => resolve(new Response('busy', { status: 503 })), 6_500);
+      });
+    });
+    const service = getFrankfurterService();
+    const pending = rejectionOf(service.getRate('USD', 'EUR', 'latest'));
+    await vi.advanceTimersByTimeAsync(12_000);
+    const error = await pending;
+
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 12_000 });
+  });
+
+  it('preserves caller abort reason during a Retry-After wait instead of relabelling as deadline expiry', async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const reason = new Error('caller aborted during retry-after');
+    install((request) =>
+      request.url.endsWith('/currencies') ? Response.json(currencies) : rateLimit('7'),
+    );
+    const service = getFrankfurterService();
+    const settled = service.getRate('USD', 'EUR', 'latest', caller.signal).then(
+      () => 'success',
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests.filter((r) => r.url.includes('/latest'))).toHaveLength(1);
+    caller.abort(reason);
+    await vi.runAllTimersAsync();
+
+    expect(await settled).toBe(reason);
+    expect(requests.filter((r) => r.url.includes('/latest'))).toHaveLength(1);
+  });
 });

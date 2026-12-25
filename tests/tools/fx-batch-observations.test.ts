@@ -143,17 +143,21 @@ describe('observed FX regressions', () => {
     expect(text).not.toContain('2024-05-31');
   });
 
-  it('attributes known missing observations to normalized deduplicated symbols', async () => {
+  it('returns observed rates and normalized deduplicated missing_symbols on partial snapshots (#54)', async () => {
     const wire = await runToolContract(fxGetRates, {
       base_currency: 'USD',
       date: '2012-06-01',
       symbols: [' isk ', 'GBP', 'ISK'],
     });
+    expect(wire.isError).toBeFalsy();
     expect(wire.structuredContent).toMatchObject({
-      error: { data: { reason: 'upstream_no_data', field: 'symbols', missing_codes: ['ISK'] } },
+      rates: { GBP: 0.8 / 1.2 },
+      missing_symbols: ['ISK'],
+      notice: 'No observation on 2012-06-01 for requested symbols: ISK.',
     });
-    expect(JSON.stringify(wire.content)).toContain('symbols');
-    expect(JSON.stringify(wire.content)).toContain('ISK');
+    const text = JSON.stringify(wire.content);
+    expect(text).toContain('Missing symbols: ISK');
+    expect(text).toContain('No observation on 2012-06-01 for requested symbols: ISK.');
   });
 
   it('preserves small conversion products and quote-per-base units on both surfaces', async () => {
@@ -259,16 +263,32 @@ describe('observed FX regressions', () => {
     }
   });
 
-  it('reports all missing requested observations without blaming present symbols', async () => {
-    const result = await runToolContract(fxGetRates, {
+  it('reports all missing requested observations beside observed symbols, and still fails when every symbol is missing (#54)', async () => {
+    const partial = await runToolContract(fxGetRates, {
       base_currency: ' usd ',
       date: '2012-06-01',
       symbols: [' isk ', 'GBP', ' jpy ', 'ISK'],
     });
-    expect(result.structuredContent).toMatchObject({
-      error: { data: { field: 'symbols', missing_codes: ['ISK', 'JPY'] } },
+    expect(partial.isError).toBeFalsy();
+    expect(partial.structuredContent).toMatchObject({
+      rates: { GBP: 0.8 / 1.2 },
+      missing_symbols: ['ISK', 'JPY'],
+      notice: 'No observation on 2012-06-01 for requested symbols: ISK, JPY.',
     });
-    expect(JSON.stringify(result.content)).toContain('ISK, JPY');
+    expect(JSON.stringify(partial.content)).toContain('Missing symbols: ISK, JPY');
+
+    const allMissing = await runToolContract(fxGetRates, {
+      base_currency: ' usd ',
+      date: '2012-06-01',
+      symbols: [' isk ', ' jpy ', 'ISK'],
+    });
+    expect(allMissing.isError).toBe(true);
+    expect(allMissing.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'upstream_no_data', field: 'symbols', missing_codes: ['ISK', 'JPY'] },
+      },
+    });
+    expect(JSON.stringify(allMissing.content)).toContain('ISK, JPY');
   });
 
   it.each([

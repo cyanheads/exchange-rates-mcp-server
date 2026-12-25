@@ -48,14 +48,14 @@ describe('statutory euro rates', () => {
           }),
       },
       {
-        match: /2025-12-31\.\.2025-12-31\?base=EUR$/,
+        match: /2025-12-31\.\.2025-12-31\?base=EUR&symbols=BGN,USD$/,
         respond: () =>
           Response.json({
             rates: { '2025-12-30': { BGN: 1.9558 }, '2025-12-31': oldFix.rates },
           }),
       },
       {
-        match: /2026-01-01\.\.2026-01-01\?base=EUR$/,
+        match: /2026-01-01\.\.2026-01-01\?base=EUR&symbols=USD$/,
         respond: () =>
           Response.json({
             rates: { '2025-12-31': oldFix.rates },
@@ -368,7 +368,7 @@ describe('statutory euro rates', () => {
         })),
       ]);
       expect(upstream.calls.map(({ request }) => request.url)).toEqual([
-        'https://api.frankfurter.dev/v1/2025-12-31..2025-12-31?base=EUR',
+        'https://api.frankfurter.dev/v1/2025-12-31..2025-12-31?base=EUR&symbols=BGN,USD',
       ]);
     } finally {
       setCanvas(undefined);

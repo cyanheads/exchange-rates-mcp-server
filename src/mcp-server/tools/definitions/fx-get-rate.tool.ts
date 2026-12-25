@@ -117,7 +117,7 @@ export const fxGetRate = tool('fx_get_rate', {
 
   async handler(input, ctx) {
     const service = getFrankfurterService();
-    const date = input.date ?? 'latest';
+    const date = input.date?.trim() || 'latest';
 
     if (date !== 'latest') {
       /** Format first — the range comparisons below are lexicographic and would misread a malformed date. */

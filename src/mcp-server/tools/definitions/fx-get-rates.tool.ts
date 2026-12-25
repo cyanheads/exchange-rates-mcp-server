@@ -18,7 +18,11 @@ import {
   RATE_SOURCE_DESCRIPTION,
   RATE_TYPE_DESCRIPTION,
 } from '@/mcp-server/tools/statutory-rate-output.js';
-import { failureOf, unsupportedCurrencyCodesOf } from '@/services/frankfurter/errors.js';
+import {
+  coverageSentence,
+  failureOf,
+  unsupportedCurrencyCodesOf,
+} from '@/services/frankfurter/errors.js';
 import {
   ECB_START_DATE,
   getFrankfurterService,
@@ -35,7 +39,7 @@ import type { ResolvedSnapshot } from '@/services/frankfurter/types.js';
 export const fxGetRates = tool('fx_get_rates', {
   inputAliases: { base: 'base_currency' },
   description:
-    'Get exchange rates for one base currency in a single snapshot, with provenance and the actual rate date. Omit symbols for the market snapshot’s available quote codes. Explicit legacy bases and symbols use statutory factors from euro adoption. Listing the base in symbols returns a rate of 1 for it.',
+    'Get exchange rates for one base currency in a single snapshot, with provenance and the actual rate date. Omit symbols for the market snapshot’s available quote codes. When some requested symbols have no observation that day, returns the observed rates with missing_symbols and a coverage notice. Explicit legacy bases and symbols use statutory factors from euro adoption. Listing the base in symbols returns a rate of 1 for it.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -72,6 +76,12 @@ export const fxGetRates = tool('fx_get_rates', {
     rates: z
       .record(z.string(), z.number())
       .describe('Map of quote currency code → exchange rate (units of quote per 1 base).'),
+    missing_symbols: z
+      .array(z.string().describe('ISO 4217 currency code with no observation on this date.'))
+      .optional()
+      .describe(
+        'Requested quote currency codes supported by Frankfurter v1 that had no observation on this date, sorted and deduplicated. Omitted when all requested symbols resolve.',
+      ),
     date_snapped: z.boolean().describe(DATE_SNAPPED_DESCRIPTION),
     rate_type: z.string().describe(RATE_TYPE_DESCRIPTION),
     source: z.string().describe(RATE_SOURCE_DESCRIPTION),
@@ -83,7 +93,9 @@ export const fxGetRates = tool('fx_get_rates', {
     notice: z
       .string()
       .optional()
-      .describe('Discloses restated units for historical RON or TRY rates.'),
+      .describe(
+        'Discloses requested symbols without an observation on this date (with known coverage bounds) and restated units for historical RON or TRY rates.',
+      ),
   },
 
   errors: [
@@ -108,7 +120,7 @@ export const fxGetRates = tool('fx_get_rates', {
     {
       reason: 'upstream_no_data',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Every requested currency is supported but Frankfurter v1 has no observation for a requested currency on this date.',
+      when: 'Every requested currency is supported but Frankfurter v1 has no observation for base_currency or for any requested symbol on this date.',
       recovery:
         "Request a date inside the currency's coverage bounds (currency_windows, or fx_list_currencies); bounds can contain gaps, so widen the range with fx_get_timeseries to find observed dates.",
     },
@@ -116,7 +128,7 @@ export const fxGetRates = tool('fx_get_rates', {
 
   async handler(input, ctx) {
     const service = getFrankfurterService();
-    const date = input.date ?? 'latest';
+    const date = input.date?.trim() || 'latest';
 
     if (date !== 'latest') {
       /** Format first — the range comparisons below are lexicographic and would misread a malformed date. */
@@ -169,8 +181,21 @@ export const fxGetRates = tool('fx_get_rates', {
       throw err;
     }
 
-    const notice = redenominationNotice(raw.date, [raw.base, ...Object.keys(raw.rates)]);
-    if (notice) ctx.enrich.notice(notice);
+    const notices: string[] = [];
+    if (raw.missingSymbols?.length) {
+      const codes = raw.missingSymbols.map(({ code }) => code);
+      const bounds = raw.missingSymbols
+        .flatMap(({ window }) =>
+          window && date !== 'latest' ? [coverageSentence({ start: date, end: date }, window)] : [],
+        )
+        .join(' ');
+      notices.push(
+        `No observation on ${date === 'latest' ? raw.date : date} for requested symbols: ${codes.join(', ')}.${bounds ? ` ${bounds}` : ''}`,
+      );
+    }
+    const units = redenominationNotice(raw.date, [raw.base, ...Object.keys(raw.rates)]);
+    if (units) notices.push(units);
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     ctx.log.info('Fetched rates snapshot', {
       base: input.base_currency,
@@ -185,6 +210,9 @@ export const fxGetRates = tool('fx_get_rates', {
       base_currency: raw.base,
       rate_date: raw.date,
       rates: raw.rates,
+      ...(raw.missingSymbols?.length && {
+        missing_symbols: raw.missingSymbols.map(({ code }) => code),
+      }),
       date_snapped: date !== 'latest' && raw.date !== date,
       rate_type: provenance.rateType,
       source: provenance.source,
@@ -197,6 +225,9 @@ export const fxGetRates = tool('fx_get_rates', {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([code, rate]) => `**${code}**: ${rate}`);
     const snapNote = result.date_snapped ? `\n${dateSnapNote(result.rate_date)}` : '';
+    const missingLine = result.missing_symbols?.length
+      ? `\nMissing symbols: ${result.missing_symbols.join(', ')}`
+      : '';
     return [
       {
         type: 'text',
@@ -205,6 +236,7 @@ export const fxGetRates = tool('fx_get_rates', {
           snapNote +
           `\n*${result.rate_type} · ${result.source}*` +
           formatFixedRates(result.fixed_rates, result.fixed_rate_date) +
+          missingLine +
           '\n\n' +
           rateLines.join('\n'),
       },
