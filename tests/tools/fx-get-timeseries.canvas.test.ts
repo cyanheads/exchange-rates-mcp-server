@@ -101,7 +101,6 @@ describe('fx_get_timeseries on a DuckDB canvas', () => {
   });
 
   it.each([
-    { supplied: false, limit: 0 },
     { supplied: false, limit: 1 },
     { supplied: false, limit: 999 },
     { supplied: true, limit: 0 },
@@ -166,6 +165,87 @@ describe('fx_get_timeseries on a DuckDB canvas', () => {
       ).toEqual([{ n: 1000 }]);
     },
   );
+
+  it('skips automatic staging when limit is 0 on an over-threshold preview-overflowing range, even at the canvas cap', async () => {
+    const tenantId = 'limit-zero-skips-auto';
+    const acquire = vi.spyOn(canvas, 'acquire');
+    getTimeSeries.mockResolvedValueOnce({
+      rows,
+      startDate,
+      endDate,
+      missingCoverage: {
+        count: 3,
+        firstDate: '2020-01-02',
+        lastDate: '2020-01-04',
+        codes: [{ code: 'USD', start: '2020-01-02', end: '2020-01-04' }],
+      },
+    });
+    try {
+      const result = await runToolContract(
+        fxGetTimeseries,
+        {
+          base_currency: 'USD',
+          quote_currency: 'EUR',
+          start_date: startDate,
+          end_date: endDate,
+          limit: 0,
+        },
+        { context: { tenantId } },
+      );
+      expect(result.isError).toBeFalsy();
+      const data = result.structuredContent as {
+        rates: Record<string, number>;
+        notice: string;
+      };
+      expect(data).toMatchObject({
+        rates: {},
+        rate_count: 1000,
+        spilled: false,
+        truncated: true,
+        next_start_date: startDate,
+        summary: { mean: 1.0000842, last: { rate: 1.0842, date: endDate } },
+      });
+      expect(data).not.toHaveProperty('canvas_id');
+      expect(data).not.toHaveProperty('table_name');
+      expect(acquire).not.toHaveBeenCalled();
+      expect(registry.countForTenant(tenantId)).toBe(0);
+      const text = result.content.map((block) => (block as { text: string }).text).join('\n');
+      for (const surface of [data.notice, text]) {
+        expect(surface).toContain('3 served publication days');
+        expect(surface).toContain('summary only');
+        expect(surface).not.toContain('Staged');
+        expect(surface).not.toContain('canvas cap');
+      }
+    } finally {
+      acquire.mockRestore();
+    }
+
+    // Fill the tenant cap (2 canvases) and confirm limit: 0 still answers inline without hitting cap.
+    const ctx = createMockContext({ tenantId });
+    await canvas.acquire(undefined, ctx);
+    await canvas.acquire(undefined, ctx);
+    getTimeSeries.mockResolvedValueOnce({ rows, startDate, endDate });
+    const atCap = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        limit: 0,
+      },
+      { context: { tenantId } },
+    );
+    expect(atCap.isError).toBeFalsy();
+    expect(atCap.structuredContent).toMatchObject({
+      spilled: false,
+      rates: {},
+      rate_count: 1000,
+      truncated: true,
+      next_start_date: startDate,
+    });
+    expect(registry.countForTenant(tenantId)).toBe(2);
+  });
 
   it('does not turn an inline-fit range into automatic staging for limit zero', async () => {
     const tenantId = 'summary-inline-fit';
@@ -442,6 +522,249 @@ describe('fx_get_timeseries on a DuckDB canvas', () => {
     });
     expect(textOf(result)).toContain(hint);
     expect(registry.countForTenant(tenantId)).toBe(2);
+  });
+
+  it('falls back inline with cap notice when automatic staging hits the tenant canvas cap on a truncated series', async () => {
+    const tenantId = 'auto-cap-truncated';
+    const ctx = createMockContext({ tenantId });
+    await canvas.acquire(undefined, ctx);
+    await canvas.acquire(undefined, ctx);
+    getTimeSeries.mockResolvedValueOnce({
+      rows,
+      startDate,
+      endDate,
+      missingCoverage: {
+        count: 2,
+        firstDate: '2020-01-02',
+        lastDate: '2020-01-03',
+        codes: [{ code: 'USD', start: '2020-01-02', end: '2020-01-03' }],
+      },
+    });
+    const result = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        limit: 999,
+      },
+      { context: { tenantId } },
+    );
+    expect(result.isError).toBeFalsy();
+    const data = result.structuredContent as {
+      rates: Record<string, number>;
+      notice: string;
+    };
+    expect(data).toMatchObject({
+      spilled: false,
+      rate_count: 1000,
+      truncated: true,
+      next_start_date: rows[500]!.date,
+      summary: { mean: 1.0000842, last: { rate: 1.0842, date: endDate } },
+    });
+    expect(data).not.toHaveProperty('canvas_id');
+    expect(data).not.toHaveProperty('table_name');
+    expect(Object.keys(data.rates)).toHaveLength(500);
+    expect(registry.countForTenant(tenantId)).toBe(2);
+    for (const surface of [data.notice, textOf(result)]) {
+      expect(surface).toContain('clamped to 500');
+      expect(surface).toContain('2 served publication days');
+      expect(surface).toContain(`start_date=${rows[500]!.date}`);
+      expect(surface).toContain('canvas cap');
+      expect(surface).toContain('canvas_id');
+    }
+  });
+
+  it('falls back inline with cap notice when automatic staging hits cap on a complete-page preview-overflowing series', async () => {
+    const tenantId = 'auto-cap-complete';
+    const ctx = createMockContext({ tenantId });
+    await canvas.acquire(undefined, ctx);
+    await canvas.acquire(undefined, ctx);
+    // 461 rows with 15-digit rates overflow 40,000 chars yet fit in one 500-row inline page.
+    const completeOverflow = rows.slice(0, 461).map((row, i) => ({
+      ...row,
+      rate: Number(`1.123456789${String(100000 + i)}`),
+    }));
+    expect(
+      completeOverflow.reduce((total, row) => total + JSON.stringify(row).length, 0),
+    ).toBeGreaterThan(40_000);
+    const completeEnd = completeOverflow.at(-1)!.date;
+    getTimeSeries.mockResolvedValueOnce({
+      rows: completeOverflow,
+      startDate,
+      endDate: completeEnd,
+    });
+    const result = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: completeEnd,
+      },
+      { context: { tenantId } },
+    );
+    expect(result.isError).toBeFalsy();
+    const data = result.structuredContent as {
+      rates: Record<string, number>;
+      notice: string;
+    };
+    expect(data).toMatchObject({
+      spilled: false,
+      rate_count: 461,
+      truncated: false,
+    });
+    expect(data).not.toHaveProperty('next_start_date');
+    expect(data).not.toHaveProperty('canvas_id');
+    expect(Object.keys(data.rates)).toHaveLength(461);
+    expect(registry.countForTenant(tenantId)).toBe(2);
+    for (const surface of [data.notice, textOf(result)]) {
+      expect(surface).toContain('canvas cap');
+      expect(surface).toContain('canvas_id');
+    }
+  });
+
+  it('rethrows non-capacity acquire failures during automatic staging', async () => {
+    const tenantId = 'auto-other-error';
+    const failure = new Error('duckdb pool crashed');
+    const hook = vi.spyOn(canvas, 'acquire').mockRejectedValueOnce(failure);
+    getTimeSeries.mockResolvedValueOnce({ rows, startDate, endDate });
+    try {
+      const ctx = createMockContext({ tenantId, errors: fxGetTimeseries.errors });
+      await expect(
+        fxGetTimeseries.handler(
+          {
+            base_currency: 'USD',
+            quote_currency: 'EUR',
+            start_date: startDate,
+            end_date: endDate,
+            stage: false,
+          },
+          ctx,
+        ),
+      ).rejects.toBe(failure);
+    } finally {
+      hook.mockRestore();
+    }
+  });
+
+  it('returns period_summaries across limit: 0 inline, explicit staging, auto-staging, and cap fallback without altering overflow eligibility', async () => {
+    // 1) limit: 0 + summarize_by on 1,000-row series skips auto-staging and returns full period_summaries.
+    const tZero = 'summarize-limit-zero';
+    getTimeSeries.mockResolvedValueOnce({ rows, startDate, endDate });
+    const zeroRes = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        limit: 0,
+        summarize_by: 'year',
+      },
+      { context: { tenantId: tZero } },
+    );
+    expect(zeroRes.isError).toBeFalsy();
+    const zeroData = zeroRes.structuredContent as {
+      period_summaries: Array<{
+        period: string;
+        rate_count: number;
+        last: { rate: number; date: string };
+      }>;
+    };
+    expect(zeroData).toMatchObject({ spilled: false, rates: {}, rate_count: 1000 });
+    expect(zeroData.period_summaries.map((p) => p.period)).toEqual(['2020', '2021', '2022']);
+    expect(zeroData.period_summaries.reduce((n, p) => n + p.rate_count, 0)).toBe(1000);
+    expect(zeroData.period_summaries.at(-1)?.last).toEqual({ rate: 1.0842, date: endDate });
+    expect(textOf(zeroRes)).toContain('| 2022 |');
+    expect(textOf(zeroRes)).toContain(`1.0842 (${endDate})`);
+    expect(registry.countForTenant(tZero)).toBe(0);
+
+    // 2) Short range with summarize_by stays inline (overflowsPreview measures daily rows only).
+    const tShort = 'summarize-short-inline';
+    getTimeSeries.mockResolvedValueOnce({ rows: rows.slice(0, 2), startDate, endDate });
+    const shortRes = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        summarize_by: 'month',
+      },
+      { context: { tenantId: tShort } },
+    );
+    expect(shortRes.structuredContent).toMatchObject({
+      spilled: false,
+      rate_count: 2,
+      period_summaries: [{ period: '2020-01', rate_count: 2 }],
+    });
+    expect(registry.countForTenant(tShort)).toBe(0);
+
+    // 3) Explicit stage: true + summarize_by stages full table AND returns full period_summaries on both surfaces.
+    const tStage = 'summarize-explicit-stage';
+    getTimeSeries.mockResolvedValueOnce({ rows, startDate, endDate });
+    const stageRes = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        stage: true,
+        limit: 0,
+        summarize_by: 'year',
+      },
+      { context: { tenantId: tStage } },
+    );
+    expect(stageRes.structuredContent).toMatchObject({
+      spilled: true,
+      rates: {},
+      rate_count: 1000,
+    });
+    expect(
+      (
+        stageRes.structuredContent as { period_summaries: Array<{ period: string }> }
+      ).period_summaries.map((p) => p.period),
+    ).toEqual(['2020', '2021', '2022']);
+    expect(textOf(stageRes)).toContain(
+      '| Period | Count | Mean | Min | Max | First | Last | Change % |',
+    );
+    expect(textOf(stageRes)).toContain('| 2020 |');
+    expect(registry.countForTenant(tStage)).toBe(1);
+
+    // 4) Auto-stage at cap + summarize_by falls back inline WITH full period_summaries and cap notice.
+    const tCap = 'summarize-cap-fallback';
+    const capCtx = createMockContext({ tenantId: tCap });
+    await canvas.acquire(undefined, capCtx);
+    await canvas.acquire(undefined, capCtx);
+    getTimeSeries.mockResolvedValueOnce({ rows, startDate, endDate });
+    const capRes = await runToolContract(
+      fxGetTimeseries,
+      {
+        base_currency: 'USD',
+        quote_currency: 'EUR',
+        start_date: startDate,
+        end_date: endDate,
+        summarize_by: 'year',
+      },
+      { context: { tenantId: tCap } },
+    );
+    expect(capRes.isError).toBeFalsy();
+    expect(capRes.structuredContent).toMatchObject({
+      spilled: false,
+      rate_count: 1000,
+      truncated: true,
+      next_start_date: rows[500]!.date,
+    });
+    expect(
+      (
+        capRes.structuredContent as { period_summaries: Array<{ period: string }> }
+      ).period_summaries.map((p) => p.period),
+    ).toEqual(['2020', '2021', '2022']);
+    expect(textOf(capRes)).toContain('canvas cap');
+    expect(textOf(capRes)).toContain('| 2022 |');
   });
 
   it('answers an inline-fit range past the threshold at the tenant canvas cap', async () => {

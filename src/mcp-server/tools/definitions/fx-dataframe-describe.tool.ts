@@ -107,7 +107,12 @@ export const fxDataframeDescribe = tool('fx_dataframe_describe', {
 
   format: (result) => {
     if (result.tables.length === 0) {
-      return [{ type: 'text', text: `Canvas \`${result.canvas_id}\` has no staged tables.` }];
+      return [
+        {
+          type: 'text',
+          text: `Canvas \`${result.canvas_id}\` has no staged tables — expires ${result.expires_at}.`,
+        },
+      ];
     }
     const lines: string[] = [`**Canvas \`${result.canvas_id}\`** — expires ${result.expires_at}\n`];
     for (const t of result.tables) {

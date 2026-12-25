@@ -62,6 +62,64 @@ const overflowsPreview = (rows: readonly SeriesRow[]) => {
   return false;
 };
 
+type SummarizeBy = 'month' | 'quarter' | 'year';
+
+interface SeriesSummary {
+  change_pct: number;
+  first: { rate: number; date: string };
+  last: { rate: number; date: string };
+  max: { rate: number; date: string };
+  mean: number;
+  min: { rate: number; date: string };
+}
+
+const observation = (row: SeriesRow) => ({ rate: row.rate, date: row.date });
+
+/**
+ * Compute full-interval summary statistics for chronologically ordered rows.
+ * Ties on min/max retain the earliest observation date; change_pct is 0 for flat/single-day periods.
+ */
+const summarizeRows = (rows: readonly SeriesRow[]): SeriesSummary | undefined => {
+  const first = rows[0];
+  if (!first) return;
+  let total = 0;
+  let min = first;
+  let max = first;
+  let last = first;
+  for (const row of rows) {
+    total += row.rate;
+    if (row.rate < min.rate) min = row;
+    if (row.rate > max.rate) max = row;
+    last = row;
+  }
+  return {
+    mean: total / rows.length,
+    min: observation(min),
+    max: observation(max),
+    first: observation(first),
+    last: observation(last),
+    change_pct: ((last.rate - first.rate) / first.rate) * 100,
+  };
+};
+
+const periodKey = (date: string, by: SummarizeBy): string => {
+  if (by === 'year') return date.slice(0, 4);
+  if (by === 'month') return date.slice(0, 7);
+  const month = Number(date.slice(5, 7));
+  return `${date.slice(0, 4)}-Q${Math.ceil(month / 3)}`;
+};
+
+/** Group chronologically ordered rows into calendar period summaries, omitting empty periods. */
+const summarizeByPeriod = (rows: readonly SeriesRow[], by: SummarizeBy) => {
+  if (rows.length === 0) return;
+  const periods: Array<{ period: string; rate_count: number } & SeriesSummary> = [];
+  for (const [period, group] of Map.groupBy(rows, (row) => periodKey(row.date, by))) {
+    const stats = summarizeRows(group);
+    if (stats) periods.push({ period, rate_count: group.length, ...stats });
+  }
+  return periods;
+};
+
 /**
  * Column types of a staged series, matching `SeriesRow`. Declared rather than sniffed
  * from the preview: a series whose leading rates are whole numbers (an identity pair
@@ -82,7 +140,7 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     to_currency: 'quote_currency',
     symbol: 'quote_currency',
   },
-  description: `Get historical rates over an inclusive date range. Market-dependent rates appear on Frankfurter v1 publication days with both legs available. Statutory euro factors apply to legacy currencies from adoption, with calendar-day rows when a statutory currency is paired with EUR or another active statutory currency. Missing-leg publication days produce coverage notices. summary covers all observations: arithmetic mean, earliest tied extrema, endpoints and percentage change. limit bounds returned rows (default/max ${INLINE_PAGE_SIZE}); 0 returns summary only. Continue inline with next_start_date, the same end_date and a positive limit. Long ranges (>90 days by default) stage beyond the 40,000-character preview budget, independently of limit. canvas_id, or stage: true on a new canvas, always stages the complete series, including short/empty results; either fails without DataCanvas, and an unknown canvas_id fails. Pass the returned canvas_id to stage another series beside it. Each registration preserves earlier tables with a unique table_name. spilled=true returns canvas_id and table_name; use fx_dataframe_describe then fx_dataframe_query for SQL. Without DataCanvas, omit canvas_id and stage to page inline.`,
+  description: `Get historical rates over an inclusive date range. Market-dependent rates appear on Frankfurter v1 publication days with both legs available. Statutory euro factors apply to legacy currencies from adoption, with calendar-day rows when a statutory currency is paired with EUR or another active statutory currency. Missing-leg publication days produce coverage notices. summary covers all observations: arithmetic mean, earliest tied extrema, endpoints and percentage change. Set summarize_by ("month", "quarter", or "year") to also return chronological period_summaries over the full requested range; pair with limit: 0 for period rollups without daily rows or staging. limit bounds returned rows (default/max ${INLINE_PAGE_SIZE}); 0 returns summary only and skips automatic staging. Continue inline with next_start_date, the same end_date and a positive limit. With a positive limit, long ranges (>90 days by default) stage automatically beyond the 40,000-character preview budget, falling back inline if the active canvas cap is reached. canvas_id, or stage: true on a new canvas, always stages the complete series, including limit: 0 and short/empty results; either fails without DataCanvas, and an unknown canvas_id fails. Pass the returned canvas_id to stage another series beside it. Each registration preserves earlier tables with a unique table_name. spilled=true returns canvas_id and table_name; use fx_dataframe_describe then fx_dataframe_query for SQL. Without DataCanvas, omit canvas_id and stage to page inline.`,
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -126,7 +184,13 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
       .min(0)
       .optional()
       .describe(
-        'Maximum observations returned in rates, default 500, clamped to 500. Use 0 for summary only; continue inline with a positive limit. Does not affect summary, counts, bounds, staging eligibility or the complete staged table.',
+        'Maximum observations returned in rates, default 500, clamped to 500. Use 0 for summary only (skips automatic staging; explicit canvas_id or stage: true still stages); continue inline with a positive limit. Does not affect summary, period_summaries, counts, bounds or the complete staged table.',
+      ),
+    summarize_by: z
+      .enum(['month', 'quarter', 'year'])
+      .optional()
+      .describe(
+        'Optional period rollup ("month", "quarter", or "year") returning period_summaries over all observed days in the requested range before limit, paging, or staging. Pair with limit: 0 for period statistics without daily rows or automatic staging.',
       ),
   }),
   output: z.object({
@@ -189,6 +253,57 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
       .describe(
         'Statistics over all observed days in the full clipped requested range before limit, paging or staging; omitted for empty ranges. Missing-leg coverage notices describe excluded served days. Continuations summarize their own requested interval.',
       ),
+    period_summaries: z
+      .array(
+        z
+          .object({
+            period: z
+              .string()
+              .describe(
+                'Calendar period key: YYYY-MM for month, YYYY-Q1 through YYYY-Q4 for quarter, or YYYY for year.',
+              ),
+            rate_count: z.number().describe('Number of observed days in this period (>= 1).'),
+            mean: z
+              .number()
+              .describe(
+                'Unweighted arithmetic mean of daily observations in this period; not an accounting-policy prescription.',
+              ),
+            min: z
+              .object({
+                rate: z.number().describe('Lowest rate in this period.'),
+                date: z.string().describe('Earliest date with the lowest rate in this period.'),
+              })
+              .describe('Minimum observation in this period.'),
+            max: z
+              .object({
+                rate: z.number().describe('Highest rate in this period.'),
+                date: z.string().describe('Earliest date with the highest rate in this period.'),
+              })
+              .describe('Maximum observation in this period.'),
+            first: z
+              .object({
+                rate: z.number().describe('First rate in this period.'),
+                date: z.string().describe('First observation date in this period.'),
+              })
+              .describe('Chronologically first observation in this period.'),
+            last: z
+              .object({
+                rate: z.number().describe('Last rate in this period (period-end rate).'),
+                date: z.string().describe('Last observation date in this period.'),
+              })
+              .describe('Chronologically last observation in this period.'),
+            change_pct: z
+              .number()
+              .describe(
+                'Percentage change from first to last observation in this period (0 for single-observation or flat periods).',
+              ),
+          })
+          .describe('Summary statistics for one calendar period with at least one observation.'),
+      )
+      .optional()
+      .describe(
+        'Chronological per-period statistics over all observed days in the full clipped requested range before limit, paging, or staging; present only when summarize_by is set and rate_count > 0. Periods with no observations are omitted.',
+      ),
     truncated: z
       .boolean()
       .describe(
@@ -209,7 +324,7 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     spilled: z
       .boolean()
       .describe(
-        'True when the complete result was staged on DataCanvas, either explicitly through canvas_id or stage: true, or automatically after exceeding the threshold and preview budget.',
+        'True when the complete result was staged on DataCanvas, either explicitly through canvas_id or stage: true, or automatically when limit is positive, the range exceeds the threshold and preview budget, and canvas capacity allows.',
       ),
     canvas_id: z
       .string()
@@ -280,7 +395,7 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'canvas_id or stage: true requests staging on a deployment with DataCanvas disabled.',
       recovery:
-        'Enable DataCanvas with CANVAS_PROVIDER_TYPE=duckdb, or omit both canvas_id and stage for inline results.',
+        'Omit canvas_id and stage to get the series inline; if the reply has next_start_date, continue from it.',
     },
   ],
 
@@ -288,14 +403,18 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     const service = getFrankfurterService();
     const config = getServerConfig();
     const today = new Date().toISOString().slice(0, 10);
+    const startDate = input.start_date.trim();
+    const endDate = input.end_date.trim();
 
     /**
      * Format first. Every check below — the Frankfurter v1 epoch bound, the future bound, and
      * the start/end ordering — is a lexicographic string comparison, so a malformed
      * date silently reads as an out-of-range or reversed range instead of a bad date.
      */
-    for (const field of ['start_date', 'end_date'] as const) {
-      const value = input[field];
+    for (const [field, value] of [
+      ['start_date', startDate],
+      ['end_date', endDate],
+    ] as const) {
       if (!isIsoDate(value)) {
         throw ctx.fail(
           'invalid_date_format',
@@ -306,28 +425,24 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     }
 
     if (
-      input.start_date < ECB_START_DATE &&
-      !supportedBeforeV1(input.start_date, input.base_currency, [input.quote_currency])
+      startDate < ECB_START_DATE &&
+      !supportedBeforeV1(startDate, input.base_currency, [input.quote_currency])
     ) {
       throw ctx.fail(
         'date_out_of_range',
-        `start_date ${input.start_date} is before Frankfurter v1 data start ${ECB_START_DATE}.`,
+        `start_date ${startDate} is before Frankfurter v1 data start ${ECB_START_DATE}.`,
       );
     }
-    if (input.end_date > today) {
-      throw ctx.fail('date_out_of_range', `end_date ${input.end_date} is in the future.`);
+    if (endDate > today) {
+      throw ctx.fail('date_out_of_range', `end_date ${endDate} is in the future.`);
     }
-    if (input.start_date > input.end_date) {
-      throw ctx.fail(
-        'invalid_range',
-        `start_date ${input.start_date} is after end_date ${input.end_date}.`,
-      );
+    if (startDate > endDate) {
+      throw ctx.fail('invalid_range', `start_date ${startDate} is after end_date ${endDate}.`);
     }
 
     // Compute calendar days to decide inline vs spillover
     const msPerDay = 86_400_000;
-    const dayCount =
-      (new Date(input.end_date).getTime() - new Date(input.start_date).getTime()) / msPerDay + 1;
+    const dayCount = (new Date(endDate).getTime() - new Date(startDate).getTime()) / msPerDay + 1;
 
     const canvas = getCanvas();
     /** canvas_id stages whatever stage says; stage alone stages on a new canvas. */
@@ -344,8 +459,8 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
       series = await service.getTimeSeries(
         input.base_currency,
         input.quote_currency,
-        input.start_date,
-        input.end_date,
+        startDate,
+        endDate,
         ctx.signal,
       );
     } catch (err) {
@@ -362,7 +477,7 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
           'upstream_no_data',
           failure.missing_codes
             ? (err as Error).message
-            : `Frankfurter v1 returned no ${base}/${quote} rates between ${input.start_date} and ${input.end_date}.`,
+            : `Frankfurter v1 returned no ${base}/${quote} rates between ${startDate} and ${endDate}.`,
           { ...failure },
         );
       }
@@ -400,7 +515,7 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     }
     if (rows.length === 0)
       notices.push(
-        `Frankfurter v1 returned no ${base}/${quote} observation between ${input.start_date} and ${input.end_date}. Weekends, holidays, a fix not yet published and currency-specific gaps can leave a valid window empty. Widen the range to look for publication days.`,
+        `Frankfurter v1 returned no ${base}/${quote} observation between ${startDate} and ${endDate}. Weekends, holidays, a fix not yet published and currency-specific gaps can leave a valid window empty. Widen the range to look for publication days.`,
       );
     const notice = (message: string) => {
       notices.push(message);
@@ -417,29 +532,10 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     });
 
     const exceedsThreshold = dayCount > config.timeseriesCanvasThresholdDays;
-    const first = rows[0];
-    const summary = (() => {
-      if (!first) return;
-      let total = 0;
-      let min = first;
-      let max = first;
-      let last = first;
-      for (const row of rows) {
-        total += row.rate;
-        if (row.rate < min.rate) min = row;
-        if (row.rate > max.rate) max = row;
-        last = row;
-      }
-      const observation = (row: typeof first) => ({ rate: row.rate, date: row.date });
-      return {
-        mean: total / rows.length,
-        min: observation(min),
-        max: observation(max),
-        first: observation(first),
-        last: observation(last),
-        change_pct: ((last.rate - first.rate) / first.rate) * 100,
-      };
-    })();
+    const summary = summarizeRows(rows);
+    const periodSummaries = input.summarize_by
+      ? summarizeByPeriod(rows, input.summarize_by)
+      : undefined;
 
     /** Fields every branch below returns identically — only rates/count/paging/spill differ. */
     const envelope = {
@@ -451,13 +547,17 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
       source: provenance.source,
       ...(statutory && { fixed_rates: statutory.fixedRates }),
       ...(summary && { summary }),
+      ...(periodSummaries && { period_summaries: periodSummaries }),
     };
 
-    if (canvas != null && (explicit || (exceedsThreshold && overflowsPreview(rows)))) {
+    const shouldAutoStage = !explicit && limit > 0 && exceedsThreshold && overflowsPreview(rows);
+    let capacityFallback = false;
+
+    if (canvas != null && (explicit || shouldAutoStage)) {
       const schema: ColumnSchema[] = statutory
         ? [...SERIES_SCHEMA, { name: 'source', type: 'VARCHAR', nullable: false }]
         : SERIES_SCHEMA;
-      let instance: CanvasInstance;
+      let instance: CanvasInstance | undefined;
       try {
         instance = await canvas.acquire(input.canvas_id, ctx);
       } catch (err) {
@@ -473,75 +573,88 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
             { cause: err },
           );
         }
-        throw err;
+        if (
+          !explicit &&
+          err instanceof McpError &&
+          err.data?.reason === 'canvas_capacity_exhausted'
+        ) {
+          capacityFallback = true;
+          ctx.log.info('Canvas cap reached during automatic staging; returning inline', {
+            base,
+            quote,
+            rowCount: rows.length,
+          });
+        } else {
+          throw err;
+        }
       }
-      const tableName = `fx_${envelope.base_currency.toLowerCase()}_${envelope.quote_currency.toLowerCase()}_${crypto.randomUUID().replaceAll('-', '')}`;
-      let retained = false;
-      try {
-        ctx.signal.throwIfAborted();
-        if (explicit) {
-          const handle = await instance.registerTable(tableName, rows, {
+      if (instance) {
+        const tableName = `fx_${envelope.base_currency.toLowerCase()}_${envelope.quote_currency.toLowerCase()}_${crypto.randomUUID().replaceAll('-', '')}`;
+        let retained = false;
+        try {
+          ctx.signal.throwIfAborted();
+          if (explicit) {
+            const handle = await instance.registerTable(tableName, rows, {
+              schema,
+              signal: ctx.signal,
+            });
+            ctx.signal.throwIfAborted();
+            const preview = rows.slice(0, limit);
+            const truncated = preview.length < rows.length;
+            notice(
+              `Staged ${rows.length} rows to table "${handle.tableName}" on canvas ${instance.canvasId}. Call fx_dataframe_describe to inspect its columns, then fx_dataframe_query to run SQL over the full series. rates holds ${truncated ? 'a preview' : 'every observation'}.`,
+            );
+            retained = true;
+            return {
+              ...envelope,
+              rates: Object.fromEntries(preview.map((row) => [row.date, row.rate])),
+              rate_count: rows.length,
+              truncated,
+              spilled: true,
+              canvas_id: instance.canvasId,
+              table_name: handle.tableName,
+            };
+          }
+          const spillResult = await spillover({
+            canvas: instance,
+            source: rows,
             schema,
+            tableName,
+            previewChars: PREVIEW_CHARS,
             signal: ctx.signal,
           });
           ctx.signal.throwIfAborted();
-          const preview = rows.slice(0, limit);
-          const truncated = preview.length < rows.length;
-          notice(
-            `Staged ${rows.length} rows to table "${handle.tableName}" on canvas ${instance.canvasId}. Call fx_dataframe_describe to inspect its columns, then fx_dataframe_query to run SQL over the full series. rates holds ${truncated ? 'a preview' : 'every observation'}.`,
-          );
-          retained = true;
-          return {
-            ...envelope,
-            rates: Object.fromEntries(preview.map((row) => [row.date, row.rate])),
-            rate_count: rows.length,
-            truncated,
-            spilled: true,
-            canvas_id: instance.canvasId,
-            table_name: handle.tableName,
-          };
-        }
-        const spillResult = await spillover({
-          canvas: instance,
-          source: rows,
-          schema,
-          tableName,
-          previewChars: PREVIEW_CHARS,
-          signal: ctx.signal,
-        });
-        ctx.signal.throwIfAborted();
 
-        ctx.log.info('Spilled to canvas', {
-          canvasId: instance.canvasId,
-          tableName,
-          rowCount: rows.length,
-          spilled: spillResult.spilled,
-        });
+          ctx.log.info('Spilled to canvas', {
+            canvasId: instance.canvasId,
+            tableName,
+            rowCount: rows.length,
+            spilled: spillResult.spilled,
+          });
 
-        if (spillResult.spilled) {
-          const { rowCount, tableName: stagedTable } = spillResult.handle;
-          notice(
-            `Staged ${rowCount} rows to table "${stagedTable}" on canvas ${instance.canvasId} — call ` +
-              'fx_dataframe_describe to inspect its columns, then fx_dataframe_query to run SQL over the ' +
-              'full series. rates holds only a preview.',
-          );
-          retained = true;
-          return {
-            ...envelope,
-            rates: Object.fromEntries(
-              spillResult.previewRows.slice(0, limit).map((row) => [row.date, row.rate]),
-            ),
-            rate_count: rowCount,
-            truncated: true,
-            spilled: true,
-            canvas_id: instance.canvasId,
-            table_name: stagedTable,
-          };
+          if (spillResult.spilled) {
+            const { rowCount, tableName: stagedTable } = spillResult.handle;
+            notice(
+              `Staged ${rowCount} rows to table "${stagedTable}" on canvas ${instance.canvasId} — call fx_dataframe_describe to inspect its columns, then fx_dataframe_query to run SQL over the full series. rates holds only a preview.`,
+            );
+            retained = true;
+            return {
+              ...envelope,
+              rates: Object.fromEntries(
+                spillResult.previewRows.slice(0, limit).map((row) => [row.date, row.rate]),
+              ),
+              rate_count: rowCount,
+              truncated: true,
+              spilled: true,
+              canvas_id: instance.canvasId,
+              table_name: stagedTable,
+            };
+          }
+          // spillover() measured a fit after all (its measure drifted from overflowsPreview), so nothing was staged — page it inline below.
+        } finally {
+          if (explicit && !retained) await instance.drop(tableName);
+          if (instance.isNew && !retained) await canvas.drop(instance.canvasId, ctx);
         }
-        // spillover() measured a fit after all (its measure drifted from overflowsPreview), so nothing was staged — page it inline below.
-      } finally {
-        if (explicit && !retained) await instance.drop(tableName);
-        if (instance.isNew && !retained) await canvas.drop(instance.canvasId, ctx);
       }
     }
 
@@ -549,26 +662,31 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
     const nextRow = rows[limit];
 
     /**
-     * An empty series, a page cut short, and a long range that never spilled all look
-     * incomplete or broken from the outside. Say which one happened, on both surfaces.
-     * The dataframe tools are unregistered without a canvas, so nothing here names them.
+     * An empty series, a page cut short, or a series that would have staged automatically
+     * but fell back inline needs clear caller-actionable wording on both surfaces.
+     * The dataframe tools are unregistered without a canvas, so canvas-off notices never name them.
      */
     const unstaged =
-      exceedsThreshold && canvas == null
-        ? `This ${dayCount}-day range is past the ${config.timeseriesCanvasThresholdDays}-day spill threshold, but ` +
-          'DataCanvas is not configured on this server, so the series is returned inline and spilled is false. ' +
-          'Set CANVAS_PROVIDER_TYPE=duckdb to stage long ranges for SQL instead.'
+      canvas == null && nextRow !== undefined && shouldAutoStage
+        ? 'SQL staging is off on this server, so the series is returned inline and spilled is false. Continue with next_start_date.'
         : undefined;
 
     if (rows.length === 0) {
       ctx.enrich.notice(notices.join(' '));
-    } else if (nextRow) {
-      const pageNote = `rates holds the first ${page.length} of ${rows.length} ${statutory ? observationDays : `observed ${observationDays}`}${page.length ? ` (${page[0]?.date} to ${page.at(-1)?.date})` : ' (summary only)'}. Call fx_get_timeseries again with start_date=${nextRow.date} and end_date=${input.end_date} and a positive limit for the next page.`;
-      notice(unstaged ? `${pageNote} ${unstaged}` : pageNote);
-    } else if (unstaged) {
-      notice(unstaged);
-    } else if (notices.length > 0) {
-      ctx.enrich.notice(notices.join(' '));
+    } else {
+      if (nextRow) {
+        notices.push(
+          `rates holds the first ${page.length} of ${rows.length} ${statutory ? observationDays : `observed ${observationDays}`}${page.length ? ` (${page[0]?.date} to ${page.at(-1)?.date})` : ' (summary only)'}. Call fx_get_timeseries again with start_date=${nextRow.date} and end_date=${endDate} and a positive limit for the next page.`,
+        );
+      }
+      if (capacityFallback) {
+        notices.push(
+          'Automatic staging was skipped because the active canvas cap was reached, so the series is returned inline and spilled is false. Pass an existing canvas_id from a prior call to stage this series on it.',
+        );
+      } else if (unstaged) {
+        notices.push(unstaged);
+      }
+      if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
     }
 
     return {
@@ -612,6 +730,19 @@ export const fxGetTimeseries = tool('fx_get_timeseries', {
         `Min: ${summary.min.rate} on ${summary.min.date}; max: ${summary.max.rate} on ${summary.max.date}.`,
         `First: ${summary.first.rate} on ${summary.first.date}; last: ${summary.last.rate} on ${summary.last.date}; change_pct: ${summary.change_pct}.`,
       );
+    }
+
+    if (result.period_summaries && result.period_summaries.length > 0) {
+      lines.push(
+        '',
+        '| Period | Count | Mean | Min | Max | First | Last | Change % |',
+        '| --- | ---: | ---: | --- | --- | --- | --- | ---: |',
+      );
+      for (const p of result.period_summaries) {
+        lines.push(
+          `| ${p.period} | ${p.rate_count} | ${p.mean} | ${p.min.rate} (${p.min.date}) | ${p.max.rate} (${p.max.date}) | ${p.first.rate} (${p.first.date}) | ${p.last.rate} (${p.last.date}) | ${p.change_pct} |`,
+        );
+      }
     }
 
     if (rateEntries.length > 0) {

@@ -88,7 +88,7 @@ describe('fx_dataframe_describe', () => {
     );
   });
 
-  it('format renders table schema', () => {
+  it('format renders table schema including expires_at', () => {
     const result = {
       canvas_id: 'abc1234567',
       tables: [
@@ -107,9 +107,38 @@ describe('fx_dataframe_describe', () => {
     const content = fxDataframeDescribe.format!(result);
     const text = (content[0] as { text: string }).text;
     expect(text).toContain('abc1234567');
+    expect(text).toContain('2026-06-05T00:00:00.000Z');
     expect(text).toContain('fx_usd_eur');
     expect(text).toContain('date');
     expect(text).toContain('DOUBLE');
     expect(text).toContain('100');
+  });
+
+  it('format renders canvas_id and expires_at when the canvas has no staged tables', async () => {
+    const expiresAt = '2026-12-26T08:22:13.003Z';
+    mockDescribe.mockResolvedValue([]);
+    mockAcquire.mockResolvedValue({
+      canvasId: 'empty12345',
+      isNew: false,
+      expiresAt,
+      describe: mockDescribe,
+    });
+    mockGetCanvas.mockReturnValue({
+      acquire: mockAcquire,
+    } as unknown as ReturnType<typeof canvasModule.getCanvas>);
+
+    const ctx = createMockContext({ errors: fxDataframeDescribe.errors });
+    const result = await fxDataframeDescribe.handler({ canvas_id: 'empty12345' }, ctx);
+    expect(result).toEqual({
+      canvas_id: 'empty12345',
+      tables: [],
+      expires_at: expiresAt,
+    });
+
+    const content = fxDataframeDescribe.format!(result);
+    const text = (content[0] as { text: string }).text;
+    expect(text).toContain('empty12345');
+    expect(text).toContain('no staged tables');
+    expect(text).toContain(expiresAt);
   });
 });

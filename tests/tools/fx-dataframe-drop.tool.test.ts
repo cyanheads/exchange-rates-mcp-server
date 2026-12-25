@@ -194,6 +194,10 @@ describe('fx_dataframe_drop', () => {
       expect(disabled?.hint).toBe('FX_ENABLE_CANVAS_DROP=true');
     });
 
+    it('keeps the deployment env var out of the caller-facing tool description', () => {
+      expect(fxDataframeDrop.description).not.toContain('FX_ENABLE_CANVAS_DROP');
+    });
+
     it('declares itself destructive and non-read-only', () => {
       expect(fxDataframeDrop.annotations).toMatchObject({
         destructiveHint: true,

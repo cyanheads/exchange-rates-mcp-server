@@ -110,19 +110,31 @@ describe('advertised date shapes with typed handler validation', () => {
       const pattern = (schema.properties!.date as { pattern: string }).pattern;
       expect(pattern).toBe('^(?:\\d{4}-\\d{2}-\\d{2}|latest)$');
       expect(new RegExp(pattern).test('latest')).toBe(true);
-      expect(
-        tool.input.safeParse({
-          base_currency: 'USD',
-          ...(tool !== fxGetRates && { quote_currency: 'EUR' }),
-          ...(tool === fxConvertCurrency && { amount: 1 }),
-          date: '2024-6-1',
-        }).success,
-      ).toBe(true);
+      for (const date of ['2024-6-1', '', '   ', ' latest ', ' 2026-12-01 ', 'LATEST']) {
+        expect(
+          tool.input.safeParse({
+            base_currency: 'USD',
+            ...(tool !== fxGetRates && { quote_currency: 'EUR' }),
+            ...(tool === fxConvertCurrency && { amount: 1 }),
+            date,
+          }).success,
+        ).toBe(true);
+      }
     },
   );
-  it('advertises only date shapes on required range dates', () => {
+  it('advertises only date shapes on required range dates without Zod shape rejection', () => {
     const schema = z.toJSONSchema(fxGetTimeseries.input);
     for (const field of ['start_date', 'end_date'])
       expect(schema.properties![field]).toMatchObject({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' });
+    for (const value of ['', '   ', ' 2026-12-01 ', 'latest']) {
+      expect(
+        fxGetTimeseries.input.safeParse({
+          base_currency: 'USD',
+          quote_currency: 'EUR',
+          start_date: value,
+          end_date: value,
+        }).success,
+      ).toBe(true);
+    }
   });
 });
