@@ -4,7 +4,7 @@ description: Analyze historical FX periods with fx_* tools, discover retired cur
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -13,7 +13,7 @@ Use the rate tools for Frankfurter v1 daily observations and for the irrevocable
 
 ## Identifiers
 
-Resolve currency names with fx_list_currencies. With include_retired enabled, use the adoption date and statutory factor for a legacy euro currency separately from its historical market coverage. A retired code can still convert after its last publication. A market coverage window can contain gaps. The fx://currencies resource lists current market codes.
+Resolve currency names with fx_list_currencies. With include_retired enabled, use the adoption date and statutory factor for a legacy euro currency separately from its historical market coverage. A legacy euro code still converts after its last market publication, at its statutory factor; other retired codes convert only inside their market coverage bounds. A market coverage window can contain gaps. The fx://currencies resource lists current market codes.
 
 Take canvas_id and table_name from a staged fx_get_timeseries response. Each registration creates a unique table name; never construct it from the currency pair. Use fx_dataframe_describe to discover the exact names and column types before SQL.
 
@@ -32,13 +32,13 @@ For historical analysis, resolve the currency codes and available coverage, then
 
 ## Workflows
 
-**Period summary.** Request zero preview observations for a period average, high, low or endpoint movement. The summary and rate_count still cover every observation in the interval. Each observation receives equal weight, regardless of transaction amount or exposure.
+**Period summary.** Request zero preview observations (limit: 0) for a period average, high, low or endpoint movement without acquiring a canvas. The summary and rate_count still cover every observation in the interval. For single-pair monthly, quarterly, or yearly rollups, pass summarize_by ("month", "quarter", or "year") with limit: 0 to return period_summaries inline with no SQL required. Each observation receives equal weight, regardless of transaction amount or exposure.
 
 **Observation retrieval.** Follow next_start_date with the original end date to continue inline results. After a zero-limit response, use a positive limit to advance. When spilled is true, query the full staged table rather than treating rates as complete; reducing the preview never removes rows from that table.
 
-With DataCanvas enabled, automatic staging requires both a range over the configured day threshold and observations exceeding the inline preview budget. Take canvas_id from the response and inspect the table with fx_dataframe_describe before querying it. Pass that canvas_id to stage further series alongside it. The tables expire with the canvas.
+With DataCanvas enabled, automatic staging requires limit > 0, a range over the configured day threshold, and observations exceeding the inline preview budget. Setting limit: 0 stays inline without acquiring a canvas; pass stage: true (or an existing canvas_id) to force staging with limit: 0. If the active canvas cap is reached during automatic staging, the call falls back inline; pass an existing canvas_id from a prior response to stage on it. Take canvas_id from a staged response and inspect the table with fx_dataframe_describe before querying it. Pass that canvas_id to stage further series alongside it. The tables expire with the canvas.
 
-**Compare series.** Request the first series with stage: true, which stages it on a new canvas even for a short range and returns the canvas_id. Pass that canvas_id, not stage again, to each subsequent fx_get_timeseries call so the other series land beside it; fx_dataframe_query reads one canvas at a time. A guessed canvas ID cannot create a workspace. If automatic staging already supplied a handle, reuse it. With DataCanvas unavailable, stage fails, so continue inline pages.
+**Compare series.** Use DuckDB SQL for multi-pair joins and custom groupings; single-pair monthly, quarterly, or yearly rollups need only summarize_by with limit: 0. Request the first series with stage: true, which stages it on a new canvas even for a short range and returns the canvas_id. Pass that canvas_id, not stage again, to each subsequent fx_get_timeseries call so the other series land beside it; fx_dataframe_query reads one canvas at a time. A guessed canvas ID cannot create a workspace. If automatic staging already supplied a handle, reuse it. With DataCanvas unavailable, stage fails, so continue inline pages.
 
 For monthly comparisons, describe both tables, then replace the quoted placeholders below with their exact returned names. The inner join compares common observation dates; compare its day counts with each series before drawing a full-period conclusion.
 
