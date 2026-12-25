@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-25
+
+Adds calendar period summaries (summarize_by) to fx_get_timeseries, partial symbol results to fx_get_rates, Frankfurter v1 response validation and range filtering, opt-in usage reports, and canvas/date fixes on mcp-ts-core 0.13.27.
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-11-27 · ⚠️ Breaking
 
 Convert former euro-area currencies at statutory rates from each adoption date.

@@ -1,6 +1,6 @@
 # exchange-rates-mcp-server - Directory Structure
 
-Generated on: 2026-11-27 18:56:45
+Generated on: 2026-12-25 09:12:20
 
 ```text
 exchange-rates-mcp-server/
@@ -242,6 +242,7 @@ exchange-rates-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
