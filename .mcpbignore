@@ -24,6 +24,7 @@
 /devcheck.config.json
 /logs/
 /.cache/
+/.tsbuildinfo*
 /Dockerfile
 /bun.lock
 /bunfig.toml
